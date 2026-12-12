@@ -1,0 +1,32 @@
+[package]
+name = "cpr-pelican-iq"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+rust-version = "1.99.1"
+
+[[bin]]
+name = "plugin"
+path = "src/main.rs"
+
+[workspace]
+
+[dependencies]
+# 与运行中的宿主保持同一份 SDK：默认指向同级的 codex-proxy-rs 源码
+# 独立分发时可改为 git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "<宿主对应提交>"
+gateway-plugin-sdk = { path = "../../codex-proxy-rs/backend/crates/gateway-plugin/sdk", features = ["io"] }
+futures-util = { version = "0.3.31", default-features = false, features = ["alloc"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+tokio = { version = "1.52.3", default-features = false, features = ["io-std", "macros", "rt", "sync", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+debug = false
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+panic = "abort"

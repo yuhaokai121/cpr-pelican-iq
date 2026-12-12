@@ -1,0 +1,57 @@
+# 推送 v* 标签（如 v0.1.2）时自动构建插件包并发布到 GitHub Release
+# 宿主后台以 GitHub 来源安装后，点「检查更新」即可拉取新版本
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+env:
+  # 编译插件所用的宿主 SDK 版本；宿主大版本升级时改这里
+  HOST_REF: v3.63.1-rc.2
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # 与宿主 Docker 镜像相同的 Debian bookworm，避免 glibc 版本不兼容
+    container: rust:1.99.1-bookworm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: cpr-pelican-iq
+
+      - uses: actions/checkout@v4
+        with:
+          repository: zyycn/codex-proxy-rs
+          ref: ${{ env.HOST_REF }}
+          path: codex-proxy-rs
+
+      - name: 校验标签与 plugin.json 版本一致
+        run: |
+          version=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' cpr-pelican-iq/plugin.json | head -n1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "标签 $GITHUB_REF_NAME 与 plugin.json 版本 $version 不一致" >&2
+            exit 1
+          fi
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+            cpr-pelican-iq/backend/target
+            codex-proxy-rs/backend/target
+          key: cargo-${{ env.HOST_REF }}-${{ hashFiles('cpr-pelican-iq/backend/Cargo.lock') }}
+          restore-keys: cargo-${{ env.HOST_REF }}-
+
+      - name: 测试、编译并打包
+        run: bash cpr-pelican-iq/scripts/build.sh
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            cpr-pelican-iq/dist/*.tar.gz
+            cpr-pelican-iq/dist/*.tar.gz.sha256

@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>账号智商检测</title>
+    <link rel="stylesheet" href="./app.css" />
+    <script defer src="./app.js"></script>
+  </head>
+  <body>
+    <main class="page">
+      <section class="panel settings" aria-labelledby="settings-title">
+        <div class="panel-head">
+          <h2 id="settings-title">检测设置</h2>
+          <label class="switch">
+            <input id="enabled" type="checkbox" />
+            <span>启用定时检测</span>
+          </label>
+        </div>
+        <div class="fields">
+          <label class="field">
+            <span>执行 Key</span>
+            <select id="clientKeyId"></select>
+          </label>
+          <label class="field">
+            <span>模型</span>
+            <input id="model" list="model-options" autocomplete="off" placeholder="选择 Key 后加载" />
+            <datalist id="model-options"></datalist>
+          </label>
+          <label class="field">
+            <span>推理强度</span>
+            <select id="reasoningEffort">
+              <option value="">模型默认</option>
+              <option value="minimal">minimal</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+            </select>
+          </label>
+          <label class="field narrow">
+            <span>间隔（分钟）</span>
+            <input id="intervalMinutes" type="number" min="1" max="10080" />
+          </label>
+          <label class="field narrow">
+            <span>并发数</span>
+            <input id="concurrency" type="number" min="1" max="8" />
+          </label>
+          <label class="field narrow">
+            <span>超时（秒）</span>
+            <input id="timeoutSeconds" type="number" min="30" max="600" />
+          </label>
+        </div>
+        <details class="prompt">
+          <summary>题目</summary>
+          <textarea id="prompt" rows="3"></textarea>
+        </details>
+        <p class="hint">
+          Key 所绑定的账号分组需要覆盖被检测的账号，否则该账号会检测失败。每次检测都是一次真实请求，会消耗账号额度。
+        </p>
+        <div class="actions">
+          <span id="settings-status" class="muted" role="status"></span>
+          <button id="save" class="button primary" type="button">保存设置</button>
+        </div>
+      </section>
+
+      <section class="toolbar" aria-label="筛选与操作">
+        <div class="stats" id="stats"></div>
+        <div class="filters" role="group" aria-label="按状态筛选">
+          <button class="chip active" data-filter="all" type="button">全部</button>
+          <button class="chip" data-filter="good" type="button">满血</button>
+          <button class="chip" data-filter="bad" type="button">降智</button>
+          <button class="chip" data-filter="failed" type="button">失败</button>
+          <button class="chip" data-filter="running" type="button">生成中</button>
+        </div>
+        <div class="toolbar-actions">
+          <span id="round" class="muted"></span>
+          <button id="run-all" class="button" type="button">全部立即检测</button>
+        </div>
+      </section>
+
+      <p id="message" class="message" role="alert" hidden></p>
+
+      <section id="preview" class="panel preview" hidden aria-labelledby="preview-title">
+        <div class="preview-head">
+          <strong id="preview-title"></strong>
+          <div class="filters" role="group" aria-label="预览内容">
+            <button class="chip active" data-tab="image" type="button">动画</button>
+            <button class="chip" data-tab="source" type="button">源码</button>
+          </div>
+          <button id="preview-close" class="icon-button" type="button" aria-label="关闭预览">✕</button>
+        </div>
+        <div class="preview-body">
+          <img id="preview-image" alt="" />
+          <pre id="preview-source" hidden></pre>
+        </div>
+        <p id="preview-note" class="muted"></p>
+      </section>
+
+      <section id="grid" class="grid" aria-live="polite"></section>
+    </main>
+  </body>
+</html>

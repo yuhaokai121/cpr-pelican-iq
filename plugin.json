@@ -1,0 +1,81 @@
+{
+  "manifestVersion": 2,
+  "name": "pelican-iq",
+  "displayName": "账号智商检测",
+  "publisher": "local",
+  "version": "0.1.1",
+  "description": "定时让每个 OpenAI 账号用 SVG 画一只骑自行车的鹈鹕，对比输出质量判断是否降智",
+  "license": "Apache-2.0",
+  "engines": {
+    "codex-proxy-rs": ">=3.63.0, <4.0.0"
+  },
+  "main": "bin/plugin",
+  "runtime": "trustedProcess",
+  "contributes": {
+    "management": {
+      "version": 2
+    },
+    "maintenance": {}
+  },
+  "configurationSchema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "resources": {
+    "web/index.html": "text/html",
+    "web/app.js": "text/javascript",
+    "web/app.css": "text/css"
+  },
+  "state": [
+    {
+      "namespace": "settings",
+      "schemaVersion": 1,
+      "schema": {
+        "type": "object"
+      },
+      "maximumRecords": 4,
+      "maximumBytes": 262144,
+      "maximumValueBytes": 65536,
+      "migratesFrom": []
+    },
+    {
+      "namespace": "summary",
+      "schemaVersion": 1,
+      "schema": {
+        "type": "object",
+        "required": ["entries"],
+        "properties": {
+          "entries": {
+            "type": "object"
+          }
+        }
+      },
+      "maximumRecords": 1,
+      "maximumBytes": 262144,
+      "maximumValueBytes": 262144,
+      "migratesFrom": []
+    },
+    {
+      "namespace": "html",
+      "schemaVersion": 1,
+      "schema": {
+        "type": "object",
+        "required": ["html", "finishedAt"],
+        "properties": {
+          "html": {
+            "type": "string"
+          },
+          "finishedAt": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "maximumRecords": 2000,
+      "maximumBytes": 16777216,
+      "maximumValueBytes": 131072,
+      "migratesFrom": []
+    }
+  ]
+}
