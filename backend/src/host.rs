@@ -4,8 +4,9 @@ use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::host::{
         AUTH_LIST, AuthListRequest, AuthListResult, AuthRuntimeAccount, KeyListRequest, LOG,
-        LogLevel, LogRequest, MODELS_LIST, ModelListRequest, ModelListResult, STATE_GET, STATE_PUT,
-        StateGetRequest, StateGetResult, StatePutRequest, StatePutResult,
+        LogLevel, LogRequest, MODELS_LIST, ModelListRequest, ModelListResult, STATE_DELETE, STATE_GET,
+        STATE_PUT, StateDeleteRequest, StateDeleteResult, StateGetRequest, StateGetResult,
+        StatePutRequest, StatePutResult,
     },
     client::{HostClient, SessionError},
 };
@@ -76,6 +77,24 @@ pub async fn state_put(
             namespace: namespace.to_owned(),
             key: key.to_owned(),
             value,
+            expected_version,
+        },
+    )
+    .await
+}
+
+pub async fn state_delete(
+    host: &HostClient,
+    namespace: &str,
+    key: &str,
+    expected_version: u64,
+) -> Result<StateDeleteResult, PluginFault> {
+    metadata(
+        host,
+        STATE_DELETE,
+        &StateDeleteRequest {
+            namespace: namespace.to_owned(),
+            key: key.to_owned(),
             expected_version,
         },
     )

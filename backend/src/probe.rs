@@ -4,7 +4,7 @@ use crate::{
     host::{describe_fault, log},
     model::{Target, generate},
     score::{evaluate, extract_html},
-    store::{self, Entry, SUMMARY_KEY, SUMMARY_NS, Settings, Status, Summary, now_ms},
+    store::{self, Entry, RunMeta, SUMMARY_KEY, SUMMARY_NS, Settings, Status, Summary, now_ms},
 };
 use gateway_plugin_sdk::{ErrorCode, PluginFault, call::host::LogLevel, client::HostClient};
 use serde_json::json;
@@ -103,6 +103,24 @@ pub async fn run(host: &HostClient, tracker: &Tracker, settings: &Settings, acco
             let (checks, score) = evaluate(&html);
             let stored = store::save_html(host, account_id, &html, finished_at).await;
             let html_bytes = u64::try_from(html.len()).unwrap_or(u64::MAX);
+            let meta = RunMeta {
+                finished_at,
+                started_at,
+                duration_ms,
+                success: true,
+                score: Some(score),
+                checks: Some(checks.clone()),
+                model: generation.model.clone(),
+                output_tokens: generation.output_tokens,
+                reasoning_tokens: generation.reasoning_tokens,
+                finish_reason: generation.finish_reason.clone(),
+                html_bytes: Some(html_bytes),
+                has_html: false,
+                error: None,
+            };
+            let recorded =
+                store::record_run(host, account_id, meta, Some(&html), settings.history_limit)
+                    .await;
             let _ = tracker
                 .update_entry(account_id, |entry| {
                     entry.status = Status::Success;
@@ -118,15 +136,24 @@ pub async fn run(host: &HostClient, tracker: &Tracker, settings: &Settings, acco
                     entry.reasoning_tokens = generation.reasoning_tokens;
                     entry.finish_reason.clone_from(&generation.finish_reason);
                     entry.html_bytes = Some(html_bytes);
-                    entry.error = stored
-                        .as_ref()
-                        .err()
-                        .map(|fault| format!("HTML 保存失败：{}", describe_fault(fault)));
+                    entry.error = match (&stored, &recorded) {
+                        (Err(fault), _) => Some(format!("HTML 保存失败：{}", describe_fault(fault))),
+                        (_, Err(fault)) => Some(format!("历史保存失败：{}", describe_fault(fault))),
+                        _ => None,
+                    };
                 })
                 .await;
         }
         Err(fault) => {
             let message = describe_fault(&fault);
+            let meta = RunMeta {
+                finished_at,
+                started_at,
+                duration_ms,
+                error: Some(message.clone()),
+                ..RunMeta::default()
+            };
+            let _ = store::record_run(host, account_id, meta, None, settings.history_limit).await;
             log(
                 host,
                 "pelican_iq.probe_failed",

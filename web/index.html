@@ -50,6 +50,10 @@
             <span>超时（秒）</span>
             <input id="timeoutSeconds" type="number" min="30" max="600" />
           </label>
+          <label class="field narrow">
+            <span>保留历史（次）</span>
+            <input id="historyLimit" type="number" min="1" max="200" />
+          </label>
         </div>
         <details class="prompt">
           <summary>题目</summary>
@@ -90,6 +94,12 @@
           </div>
           <button id="preview-close" class="icon-button" type="button" aria-label="关闭预览">✕</button>
         </div>
+        <div class="history-head">
+          <span>历史结果</span>
+          <span id="preview-count" class="muted"></span>
+        </div>
+        <div id="preview-history" class="history" role="list" aria-label="历史结果"></div>
+        <p id="preview-meta" class="preview-meta"></p>
         <div class="preview-body">
           <img id="preview-image" alt="" />
           <pre id="preview-source" hidden></pre>

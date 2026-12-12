@@ -3,8 +3,9 @@
 use crate::{
     host::{describe_fault, list_accounts, list_keys, list_models},
     store::{
-        self, Entry, HTML_NS, HtmlRecord, QUEUE_KEY, Queue, SETTINGS_KEY, SETTINGS_NS,
-        SUMMARY_KEY, SUMMARY_NS, Settings, Status, Summary, now_ms,
+        self, Entry, HISTORY_NS, HTML_NS, History, HtmlRecord, QUEUE_KEY, Queue, RUNS_NS,
+        RunMeta, SETTINGS_KEY, SETTINGS_NS, SUMMARY_KEY, SUMMARY_NS, Settings, Status, Summary,
+        now_ms, run_key,
     },
 };
 use gateway_plugin_sdk::{
@@ -38,6 +39,8 @@ pub fn registration() -> ManagementRegistration {
             get("api/overview"),
             get("api/models"),
             get("api/html"),
+            get("api/history"),
+            get("api/run-html"),
             post("api/settings"),
             post("api/run"),
         ],
@@ -137,6 +140,40 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Reply {
                 None => error(404, "该账号还没有生成结果"),
             }
         }
+        ("GET", "api/history") => {
+            let Some(account_id) = query_param(&request.query, "accountId") else {
+                return error(400, "缺少 accountId");
+            };
+            history(call, &account_id).await
+        }
+        ("GET", "api/run-html") => {
+            let Some(account_id) = query_param(&request.query, "accountId") else {
+                return error(400, "缺少 accountId");
+            };
+            let Some(finished_at) = query_param(&request.query, "finishedAt")
+                .and_then(|value| value.parse::<i64>().ok())
+            else {
+                return error(400, "缺少 finishedAt");
+            };
+            let (record, _) = store::load::<Option<HtmlRecord>>(
+                &call.host,
+                RUNS_NS,
+                &run_key(&account_id, finished_at),
+            )
+            .await?;
+            let record = match record {
+                Some(record) => Some(record),
+                // 升级前的结果只存在「最近一次」记录里
+                None => store::load::<Option<HtmlRecord>>(&call.host, HTML_NS, &account_id)
+                    .await?
+                    .0
+                    .filter(|record| record.finished_at == finished_at),
+            };
+            match record {
+                Some(record) => respond(200, &record),
+                None => error(404, "这次检测的结果已不在保留范围内"),
+            }
+        }
         ("POST", "api/settings") => save_settings(call).await,
         ("POST", "api/run") => enqueue(call).await,
         _ => error(404, "接口不存在"),
@@ -199,6 +236,36 @@ async fn overview(call: &TypedCall<ManagementRequest>) -> Reply {
             "lastRoundAt": summary.last_round_at,
         }),
     )
+}
+
+/// 账号的检测历史，从新到旧；升级前只有「最近一次」结果时，用它和摘要补出一条
+async fn history(call: &TypedCall<ManagementRequest>, account_id: &str) -> Reply {
+    let host = &call.host;
+    let (mut history, _) = store::load::<History>(host, HISTORY_NS, account_id).await?;
+    if history.runs.is_empty() {
+        let (latest, _) = store::load::<Option<HtmlRecord>>(host, HTML_NS, account_id).await?;
+        if let Some(latest) = latest {
+            let (summary, _) = store::load::<Summary>(host, SUMMARY_NS, SUMMARY_KEY).await?;
+            let entry = summary
+                .entries
+                .get(account_id)
+                .filter(|entry| entry.last_success_at == Some(latest.finished_at));
+            history.runs.push(RunMeta {
+                finished_at: latest.finished_at,
+                success: true,
+                has_html: true,
+                score: entry.and_then(|entry| entry.score),
+                checks: entry.and_then(|entry| entry.checks.clone()),
+                model: entry.and_then(|entry| entry.model.clone()),
+                output_tokens: entry.and_then(|entry| entry.output_tokens),
+                reasoning_tokens: entry.and_then(|entry| entry.reasoning_tokens),
+                duration_ms: entry.and_then(|entry| entry.duration_ms).unwrap_or(0),
+                ..RunMeta::default()
+            });
+        }
+    }
+    history.runs.reverse();
+    respond(200, &json!({ "runs": history.runs }))
 }
 
 async fn save_settings(call: &TypedCall<ManagementRequest>) -> Reply {

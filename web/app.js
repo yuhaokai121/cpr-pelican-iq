@@ -19,6 +19,7 @@
     filter: 'all',
     cards: new Map(),
     html: new Map(),
+    history: new Map(),
     htmlQueue: [],
     htmlActive: 0,
     preview: null,
@@ -186,24 +187,32 @@
   }
 
   // ---------- HTML 按需加载 ----------
+  // 缓存键为「账号 ID:完成时间」；卡片的最近一次结果与历史中的同一次检测共用缓存
+
+  const HTML_CACHE_LIMIT = 300
 
   function htmlKey(account) {
     return `${account.accountId}:${account.lastSuccessAt || 0}`
   }
 
   function requestHtml(account) {
-    if (!account.lastSuccessAt)
-      return
-    const key = htmlKey(account)
+    if (account.lastSuccessAt)
+      requestRun(account.accountId, account.lastSuccessAt, true)
+  }
+
+  function requestRun(accountId, finishedAt, latest) {
+    const key = `${accountId}:${finishedAt}`
     if (state.html.has(key))
       return
-    // 同一账号只保留最新一次结果的缓存
-    for (const old of state.html.keys()) {
-      if (old.startsWith(`${account.accountId}:`))
+    state.html.set(key, { loading: true })
+    // 超出上限时丢弃最早加载的结果，下次用到时重新读取
+    for (const [old, value] of state.html) {
+      if (state.html.size <= HTML_CACHE_LIMIT)
+        break
+      if (!value.loading)
         state.html.delete(old)
     }
-    state.html.set(key, { loading: true })
-    state.htmlQueue.push({ key, accountId: account.accountId })
+    state.htmlQueue.push({ key, accountId, finishedAt, latest })
     pumpHtml()
   }
 
@@ -211,7 +220,10 @@
     while (state.htmlActive < HTML_FETCH_CONCURRENCY && state.htmlQueue.length) {
       const job = state.htmlQueue.shift()
       state.htmlActive++
-      api('GET', 'api/html', { query: { accountId: job.accountId } })
+      const request = job.latest
+        ? api('GET', 'api/html', { query: { accountId: job.accountId } })
+        : api('GET', 'api/run-html', { query: { accountId: job.accountId, finishedAt: String(job.finishedAt) } })
+      request
         .then((record) => {
           state.html.set(job.key, { html: record.html, url: svgDataUrl(record.html) })
         })
@@ -266,8 +278,8 @@
     const actions = el('div', 'card-actions')
     const view = el('button', 'icon-button')
     view.type = 'button'
-    view.title = '预览'
-    view.setAttribute('aria-label', '预览')
+    view.title = '预览与历史'
+    view.setAttribute('aria-label', '预览与历史')
     view.append(ICONS.eye())
     view.addEventListener('click', () => openPreview(card.account.accountId))
     const retry = el('button', 'icon-button')
@@ -478,12 +490,149 @@
     const card = state.cards.get(accountId)
     if (!card)
       return
-    state.preview = { accountId, tab: state.preview ? state.preview.tab : 'image' }
+    state.preview = { accountId, tab: state.preview ? state.preview.tab : 'image', finishedAt: null }
+    const history = state.history.get(accountId)
+    if (history && history.error)
+      state.history.delete(accountId)
     requestHtml(card.account)
     renderPreview()
     $('preview').hidden = false
     $('preview').scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
+
+  // ---------- 历史 ----------
+
+  function historySignature(account) {
+    return `${account.runs || 0}:${account.lastSuccessAt || 0}:${account.finishedAt || 0}`
+  }
+
+  function loadHistory(account) {
+    const signature = historySignature(account)
+    const current = state.history.get(account.accountId)
+    // 失败后不自动重试，账号有新结果或重新打开预览时再读
+    if (current && (current.loading || current.signature === signature))
+      return
+    state.history.set(account.accountId, { signature, loading: true, runs: current && current.runs })
+    api('GET', 'api/history', { query: { accountId: account.accountId } })
+      .then((data) => {
+        state.history.set(account.accountId, { signature, runs: data.runs || [] })
+      })
+      .catch((error) => {
+        state.history.set(account.accountId, { signature, error: error.message, runs: current && current.runs })
+      })
+      .finally(() => {
+        if (state.preview && state.preview.accountId === account.accountId)
+          renderPreview()
+      })
+  }
+
+  function formatFull(ms) {
+    const date = new Date(ms)
+    const pad = value => String(value).padStart(2, '0')
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  }
+
+  function starText(score) {
+    return score == null ? '' : '★'.repeat(score) + '☆'.repeat(3 - score)
+  }
+
+  // 历史缩略图进入可视区域才加载
+  const stripVisibility = 'IntersectionObserver' in window
+    ? new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting || !state.preview)
+            continue
+          const finishedAt = Number(entry.target.dataset.finishedAt)
+          requestRun(state.preview.accountId, finishedAt, false)
+          stripVisibility.unobserve(entry.target)
+        }
+      }, { root: null, rootMargin: '200px' })
+    : null
+
+  function thumbState(accountId, run) {
+    if (!run.success)
+      return 'failed'
+    if (!run.hasHtml)
+      return 'gone'
+    const cached = state.html.get(`${accountId}:${run.finishedAt}`)
+    if (!cached || cached.loading)
+      return 'loading'
+    if (cached.error)
+      return 'error'
+    return cached.url || 'nosvg'
+  }
+
+  function renderHistory(account, runs, selectedAt) {
+    const strip = $('preview-history')
+    const count = $('preview-count')
+    count.textContent = runs ? `共 ${runs.length} 次` : ''
+    if (!runs) {
+      strip.dataset.signature = ''
+      strip.replaceChildren(el('span', 'muted', '加载历史…'))
+      return
+    }
+    if (!runs.length) {
+      strip.dataset.signature = ''
+      strip.replaceChildren(el('span', 'muted', '还没有检测记录'))
+      return
+    }
+    const signature = `${account.accountId}|${runs.map(run => `${run.finishedAt}${run.hasHtml ? 'h' : ''}`).join(',')}`
+    if (strip.dataset.signature !== signature) {
+      strip.dataset.signature = signature
+      if (stripVisibility)
+        stripVisibility.disconnect()
+      const items = runs.map((run) => {
+        const item = el('button', 'history-item')
+        item.type = 'button'
+        item.dataset.finishedAt = String(run.finishedAt)
+        item.title = run.success ? formatFull(run.finishedAt) : `${formatFull(run.finishedAt)}\n${run.error || '失败'}`
+        const box = el('span', 'history-thumb')
+        const time = el('span', 'history-time', formatClock(run.finishedAt))
+        const mark = run.success
+          ? el('span', 'history-stars', starText(run.score))
+          : el('span', 'history-failed', '失败')
+        item.append(box, time, mark)
+        item.addEventListener('click', () => {
+          if (!state.preview)
+            return
+          state.preview.finishedAt = run.finishedAt
+          renderPreview()
+        })
+        if (run.success && run.hasHtml) {
+          if (stripVisibility)
+            stripVisibility.observe(item)
+          else
+            requestRun(account.accountId, run.finishedAt, false)
+        }
+        return item
+      })
+      strip.replaceChildren(...items)
+    }
+    for (const item of strip.children) {
+      const run = runs.find(candidate => String(candidate.finishedAt) === item.dataset.finishedAt)
+      if (!run)
+        continue
+      item.classList.toggle('selected', run.finishedAt === selectedAt)
+      const status = thumbState(account.accountId, run)
+      if (item.dataset.state === status)
+        continue
+      item.dataset.state = status
+      const box = item.firstChild
+      if (status.startsWith('data:')) {
+        const img = el('img')
+        img.alt = ''
+        img.decoding = 'async'
+        img.src = status
+        box.replaceChildren(img)
+      }
+      else {
+        const text = { failed: '✗', gone: '已清理', loading: '…', error: '读取失败', nosvg: '无 SVG' }[status] || ''
+        box.replaceChildren(el('span', 'placeholder', text))
+      }
+    }
+  }
+
+  // ---------- 预览 ----------
 
   function renderPreview() {
     const preview = state.preview
@@ -493,20 +642,68 @@
     if (!card)
       return
     const account = card.account
-    $('preview-title').textContent = `${account.name || account.accountId}${account.model ? ` · ${account.model}` : ''}`
+    loadHistory(account)
+    const history = state.history.get(account.accountId)
+    const runs = history && history.runs
+    let run = runs && runs.length
+      ? runs.find(candidate => candidate.finishedAt === preview.finishedAt) || runs[0]
+      : null
+    if (!run && account.lastSuccessAt)
+      run = { finishedAt: account.lastSuccessAt, success: true, hasHtml: true, score: account.score, model: account.model, outputTokens: account.outputTokens, reasoningTokens: account.reasoningTokens, durationMs: account.durationMs }
+    renderHistory(account, runs, run && run.finishedAt)
+
+    const model = (run && run.model) || account.model
+    $('preview-title').textContent = `${account.name || account.accountId}${model ? ` · ${model}` : ''}`
     for (const button of document.querySelectorAll('#preview [data-tab]'))
       button.classList.toggle('active', button.dataset.tab === preview.tab)
-    const cached = account.lastSuccessAt ? state.html.get(htmlKey(account)) : null
+
     const image = $('preview-image')
     const source = $('preview-source')
     const note = $('preview-note')
+    const meta = $('preview-meta')
     image.hidden = preview.tab !== 'image'
     source.hidden = preview.tab !== 'source'
     note.textContent = ''
+    meta.textContent = ''
+
+    if (!run) {
+      image.removeAttribute('src')
+      source.textContent = '暂无结果'
+      note.textContent = history && history.loading ? '加载中…' : '该账号还没有检测结果'
+      return
+    }
+    const parts = [formatFull(run.finishedAt)]
+    if (run.success && run.score != null)
+      parts.push(`${TIERS[run.score]} ${starText(run.score)}`)
+    if (run.durationMs)
+      parts.push(`用时 ${formatSeconds(run.durationMs)}`)
+    if (run.outputTokens != null)
+      parts.push(`输出 ${formatTokens(run.outputTokens)} · 推理 ${formatTokens(run.reasoningTokens)}`)
+    if (run.finishReason && run.finishReason !== 'stop')
+      parts.push(`结束：${run.finishReason}`)
+    meta.textContent = parts.join(' · ')
+
+    if (!run.success) {
+      image.removeAttribute('src')
+      image.hidden = true
+      source.textContent = ''
+      note.textContent = `本次失败：${run.error || '未知错误'}`
+      return
+    }
+    if (!run.hasHtml) {
+      image.removeAttribute('src')
+      image.hidden = true
+      source.textContent = ''
+      note.textContent = run.error || '这次检测的结果已被清理，只保留了评分'
+      return
+    }
+    const latest = run.finishedAt === account.lastSuccessAt
+    requestRun(account.accountId, run.finishedAt, latest)
+    const cached = state.html.get(`${account.accountId}:${run.finishedAt}`)
     if (!cached || cached.loading) {
       image.removeAttribute('src')
-      source.textContent = account.lastSuccessAt ? '加载中…' : '暂无结果'
-      note.textContent = account.lastSuccessAt ? '加载中…' : '该账号还没有成功的检测结果'
+      source.textContent = '加载中…'
+      note.textContent = '加载中…'
       return
     }
     if (cached.error) {
@@ -529,6 +726,7 @@
       note.textContent = '该动画由脚本驱动；为安全起见预览不执行脚本，只显示静态画面或 CSS/SMIL 动画部分'
   }
 
+
   // ---------- 设置 ----------
 
   function fillSettings(settings) {
@@ -538,6 +736,7 @@
     $('intervalMinutes').value = settings.intervalMinutes
     $('concurrency').value = settings.concurrency
     $('timeoutSeconds').value = settings.timeoutSeconds
+    $('historyLimit').value = settings.historyLimit
     $('prompt').value = settings.prompt
     fillKeys(settings.clientKeyId)
   }
@@ -583,6 +782,7 @@
       intervalMinutes: Number($('intervalMinutes').value),
       concurrency: Number($('concurrency').value),
       timeoutSeconds: Number($('timeoutSeconds').value),
+      historyLimit: Number($('historyLimit').value),
       prompt: $('prompt').value,
     }
   }
@@ -682,6 +882,8 @@
     $('run-all').addEventListener('click', () => runAccounts(null))
     $('preview-close').addEventListener('click', () => {
       state.preview = null
+      if (stripVisibility)
+        stripVisibility.disconnect()
       $('preview').hidden = true
     })
     for (const button of document.querySelectorAll('#preview [data-tab]')) {
