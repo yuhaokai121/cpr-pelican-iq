@@ -123,9 +123,10 @@
     return svg
   }
   const ICONS = {
-    eye: () => icon([['path', { d: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z' }], ['circle', { cx: '12', cy: '12', r: '3' }]]),
     refresh: () => icon([['path', { d: 'M21 12a9 9 0 0 1-15.5 6.2L3 16' }], ['path', { d: 'M3 12a9 9 0 0 1 15.5-6.2L21 8' }], ['path', { d: 'M21 3v5h-5' }], ['path', { d: 'M3 21v-5h5' }]]),
     clock: () => icon([['circle', { cx: '12', cy: '12', r: '9' }], ['path', { d: 'M12 7v5l3 2' }]]),
+    play: () => icon([['polygon', { points: '7 4 20 12 7 20 7 4' }]]),
+    copy: () => icon([['rect', { x: '9', y: '9', width: '11', height: '11', rx: '2' }], ['path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }]]),
   }
 
   // ---------- 生成结果 → 可安全展示的 SVG 图片 ----------
@@ -287,20 +288,11 @@
   }
 
   // ---------- HTML 按需加载 ----------
-  // 缓存键为「账号 ID:完成时间」；卡片的最近一次结果与历史中的同一次检测共用缓存
+  // 缓存键为「账号 ID:完成时间」，一律按完成时间读取，不会因为后台刚跑完新的一次而错位
 
   const HTML_CACHE_LIMIT = 400
 
-  function htmlKey(account) {
-    return `${account.accountId}:${account.lastSuccessAt || 0}`
-  }
-
-  function requestHtml(account) {
-    if (account.lastSuccessAt)
-      requestRun(account.accountId, account.lastSuccessAt, true)
-  }
-
-  function requestRun(accountId, finishedAt, latest) {
+  function requestRun(accountId, finishedAt) {
     const key = `${accountId}:${finishedAt}`
     if (state.html.has(key))
       return
@@ -312,20 +304,21 @@
       if (!value.loading)
         state.html.delete(old)
     }
-    state.htmlQueue.push({ key, accountId, finishedAt, latest })
+    state.htmlQueue.push({ key, accountId, finishedAt })
     pumpHtml()
+  }
+
+  function htmlRecord(html) {
+    return { html, url: svgDataUrl(html), scripted: scriptDriven(html) }
   }
 
   function pumpHtml() {
     while (state.htmlActive < HTML_FETCH_CONCURRENCY && state.htmlQueue.length) {
       const job = state.htmlQueue.shift()
       state.htmlActive++
-      const request = job.latest
-        ? api('GET', 'api/html', { query: { accountId: job.accountId } })
-        : api('GET', 'api/run-html', { query: { accountId: job.accountId, finishedAt: String(job.finishedAt) } })
-      request
+      api('GET', 'api/run-html', { query: { accountId: job.accountId, finishedAt: String(job.finishedAt) } })
         .then((record) => {
-          state.html.set(job.key, { html: record.html, url: svgDataUrl(record.html), scripted: scriptDriven(record.html) })
+          state.html.set(job.key, htmlRecord(record.html))
         })
         .catch((error) => {
           state.html.set(job.key, { error: error.message })
@@ -333,10 +326,8 @@
         .finally(() => {
           state.htmlActive--
           const card = state.cards.get(job.accountId)
-          if (card) {
-            renderThumb(card, true)
+          if (card)
             renderRowHistory(card)
-          }
           if (state.preview && state.preview.accountId === job.accountId)
             renderPreview()
           pumpHtml()
@@ -351,134 +342,71 @@
           if (!card)
             continue
           card.visible = entry.isIntersecting
-          if (card.visible) {
-            requestHtml(card.account)
+          if (card.visible)
             loadHistory(card.account)
-          }
         }
       }, { rootMargin: '400px' })
     : null
 
-  // ---------- 卡片 ----------
+  // ---------- 账号行 ----------
 
   function createCard(account) {
     const root = el('article', 'row')
     root.dataset.accountId = account.accountId
-    const box = el('div', 'card')
 
-    const head = el('div', 'card-head')
+    const head = el('header', 'row-head')
     const badge = el('span', 'badge')
+    const title = el('div', 'row-title')
     const name = el('span', 'account-name')
+    const sub = el('span', 'row-sub')
+    title.append(name, sub)
+    const tier = el('span', 'tier-pill')
     const runs = el('span', 'runs')
     runs.title = '累计检测次数'
     const runsText = el('span')
     runs.append(ICONS.clock(), runsText)
-    head.append(badge, name, runs)
-
-    const thumb = el('button', 'thumb')
-    thumb.type = 'button'
-    thumb.setAttribute('aria-label', '预览动画')
-    thumb.addEventListener('click', () => openPreview(card.account.accountId))
-
-    const actions = el('div', 'card-actions')
-    const view = el('button', 'icon-button')
-    view.type = 'button'
-    view.title = '预览与历史'
-    view.setAttribute('aria-label', '预览与历史')
-    view.append(ICONS.eye())
-    view.addEventListener('click', () => openPreview(card.account.accountId))
+    const actions = el('div', 'row-actions')
     const retry = el('button', 'icon-button')
     retry.type = 'button'
     retry.title = '立即重新检测'
     retry.setAttribute('aria-label', '立即重新检测')
     retry.append(ICONS.refresh())
     retry.addEventListener('click', () => runAccounts([card.account.accountId]))
-    actions.append(view, retry)
+    actions.append(retry)
+    head.append(badge, title, tier, runs, actions)
 
-    const status = el('div', 'status')
+    const meta = el('div', 'row-meta')
+    const status = el('span', 'status')
     const statusLabel = el('span', 'label')
-    const statusTime = el('span', 'muted')
+    const statusTime = el('span')
     status.append(statusLabel, statusTime)
+    const checks = el('span', 'checks')
+    const historyCount = el('span', 'count')
+    meta.append(status, checks, historyCount)
 
-    const verdict = el('div', 'verdict')
+    const error = el('div', 'verdict error')
+    error.hidden = true
 
-    const foot = el('div', 'card-foot')
-    const tier = el('div', 'tier')
-    const who = el('span', 'who')
-    const stars = el('span', 'stars')
-    tier.append(who, stars)
-    const lastSuccess = el('div')
-    foot.append(tier, lastSuccess)
-
-    box.append(head, thumb, actions, status, verdict, foot)
-
-    // 历史结果直接铺在卡片右侧，从新到旧横向排列
-    const historyBox = el('div', 'row-history')
-    const historyHead = el('div', 'history-head')
-    const historyCount = el('span', 'muted')
-    historyHead.append(el('span', null, '历史结果'), historyCount)
     const strip = el('div', 'history')
     strip.setAttribute('role', 'list')
     strip.setAttribute('aria-label', '历史结果')
-    historyBox.append(historyHead, strip)
 
-    root.append(box, historyBox)
-    const card = { root, badge, name, runsText, thumb, view, retry, status, statusLabel, statusTime, verdict, who, stars, lastSuccess, strip, historyCount, account, thumbKey: null, visible: false }
+    root.append(head, meta, error, strip)
+    const card = { root, badge, name, sub, tier, runsText, retry, status, statusLabel, statusTime, checks, error, strip, historyCount, account, visible: false }
     if (visibility)
       visibility.observe(root)
     return card
   }
 
-  function renderThumb(card, force) {
-    const account = card.account
-    const key = account.lastSuccessAt ? htmlKey(account) : 'none'
-    const cached = state.html.get(key)
-    const signature = `${key}|${cached ? (cached.loading ? 'l' : cached.url ? 'u' : 'e') : 'n'}`
-    if (!force && card.thumbKey === signature)
-      return
-    card.thumbKey = signature
-    card.thumb.replaceChildren()
-    if (!account.lastSuccessAt) {
-      card.thumb.append(el('span', 'placeholder', account.status === 'running' ? '生成中…' : '暂无结果'))
-      return
-    }
-    if (!cached) {
-      card.thumb.append(el('span', 'placeholder', '加载中…'))
-      if (!visibility || card.visible)
-        requestHtml(account)
-      return
-    }
-    if (cached.loading) {
-      card.thumb.append(el('span', 'placeholder', '加载中…'))
-      return
-    }
-    if (cached.error) {
-      card.thumb.append(el('span', 'placeholder', `读取失败：${cached.error}`))
-      return
-    }
-    if (!cached.url) {
-      card.thumb.append(el('span', 'placeholder', '输出中没有 SVG'))
-      return
-    }
-    const img = el('img')
-    img.alt = `${account.name} 生成的鹈鹕骑车动画`
-    img.decoding = 'async'
-    img.src = cached.url
-    img.addEventListener('error', () => {
-      card.thumb.replaceChildren(el('span', 'placeholder', 'SVG 无法单独渲染，可在预览中查看源码'))
-    })
-    card.thumb.append(img)
-    if (cached.scripted)
-      card.thumb.append(scriptTag())
-  }
-
   const STATUS_TEXT = {
     idle: '未检测',
     queued: '排队中',
-    running: '本轮生成中',
+    running: '生成中',
     success: '本轮成功',
     failed: '本轮失败',
   }
+
+  const CHECK_ITEMS = [['svg', 'SVG'], ['animation', '动画'], ['wheels', '车轮'], ['pelican', '鹈鹕'], ['complete', '完整'], ['substantial', '篇幅']]
 
   function renderCard(card) {
     const account = card.account
@@ -486,9 +414,22 @@
     card.root.classList.toggle('disabled', !account.enabled)
     card.badge.textContent = plan.text
     card.badge.className = `badge ${plan.cls}`
-    card.name.textContent = account.name || account.accountId
-    card.name.title = account.email || account.name || ''
+    const name = account.name || account.accountId
+    card.name.textContent = name
+    card.name.title = account.accountId
+    card.sub.textContent = account.email && account.email !== name ? account.email : ''
     card.runsText.textContent = String(account.runs || 0)
+
+    const score = account.score
+    card.tier.className = `tier-pill${score == null ? '' : ` tier-${score}`}`
+    card.tier.replaceChildren()
+    if (score == null) {
+      card.tier.textContent = '未评分'
+    }
+    else {
+      card.tier.append(el('span', null, TIERS[score]), el('span', 'stars', starText(score)))
+      card.tier.title = `最近一次成功检测：${score} / 3 星`
+    }
 
     const status = account.enabled ? account.status : 'idle'
     card.status.className = `status ${status}`
@@ -496,38 +437,24 @@
     renderStatusTime(card)
     card.retry.disabled = !account.enabled || status === 'running' || status === 'queued'
 
-    card.verdict.replaceChildren()
-    card.verdict.className = 'verdict'
-    if (status === 'failed' && account.error) {
-      card.verdict.classList.add('error')
-      card.verdict.textContent = account.error
-    }
-    else if (account.checks && account.lastSuccessAt) {
-      const checks = el('div', 'checks')
-      const items = [['svg', 'SVG'], ['animation', '动画'], ['wheels', '车轮'], ['pelican', '鹈鹕'], ['complete', '完整'], ['substantial', '篇幅']]
-      for (const [field, label] of items) {
-        const ok = Boolean(account.checks[field])
-        checks.append(el('span', ok ? '' : 'miss', `${ok ? '✓' : '✗'} ${label}`))
-      }
-      checks.append(el('span', 'muted', `输出 ${formatTokens(account.outputTokens)} · 推理 ${formatTokens(account.reasoningTokens)}`))
+    // 检查项全部通过时只显示一句，否则只列出没通过的
+    card.checks.replaceChildren()
+    if (account.checks && account.lastSuccessAt) {
+      const missed = CHECK_ITEMS.filter(([field]) => !account.checks[field])
+      if (missed.length)
+        card.checks.append(...missed.map(([, label]) => el('span', 'miss', `✗ ${label}`)))
+      else
+        card.checks.append(el('span', 'ok', '✓ 6 项检查通过'))
+      card.checks.title = CHECK_ITEMS.map(([field, label]) => `${account.checks[field] ? '✓' : '✗'} ${label}`).join('  ')
+      card.checks.append(el('span', null, `输出 ${formatTokens(account.outputTokens)} · 推理 ${formatTokens(account.reasoningTokens)}`))
       if (account.finishReason && account.finishReason !== 'stop')
-        checks.append(el('span', 'miss', `结束：${account.finishReason}`))
-      card.verdict.append(checks)
-      if (account.error)
-        card.verdict.append(el('div', 'miss', account.error))
+        card.checks.append(el('span', 'miss', `结束：${account.finishReason}`))
     }
 
-    const score = account.score
-    const who = account.email || account.name || account.accountId
-    card.who.textContent = score == null ? who : `${who} - ${TIERS[score]}`
-    card.stars.replaceChildren()
-    if (score != null) {
-      for (let index = 0; index < 3; index++)
-        card.stars.append(el('span', index < score ? '' : 'off', '★'))
-      card.stars.title = `${score} / 3`
-    }
-    card.lastSuccess.textContent = `最近成功 ${formatClock(account.lastSuccessAt)}`
-    renderThumb(card, false)
+    const error = status === 'failed' || account.error ? account.error : ''
+    card.error.hidden = !error
+    card.error.textContent = error || ''
+
     if (card.visible)
       loadHistory(account)
     renderRowHistory(card)
@@ -577,9 +504,15 @@
           for (const item of card.strip.children)
             stripVisibility.unobserve(item)
         }
+        if (state.preview && state.preview.accountId === id)
+          closePreview()
         state.cards.delete(id)
       }
     }
+    // 展开大图的那一行被筛选掉时先收起大图，面板不能跟着这一行离开文档
+    const previewCard = state.preview && state.cards.get(state.preview.accountId)
+    if (previewCard && !ordered.includes(previewCard.root))
+      closePreview()
     // 只在顺序或成员变化时重排 DOM，避免缩略图动画被重置
     const current = [...grid.children]
     const same = current.length === ordered.length && current.every((node, index) => node === ordered[index])
@@ -649,9 +582,11 @@
     return score == null ? '' : '★'.repeat(score) + '☆'.repeat(3 - score)
   }
 
-  function scriptTag() {
-    const tag = el('span', 'script-tag', 'JS')
-    tag.title = '动画由脚本驱动：脚本画出的部分（例如随踏板运动的腿）在静态预览里看不到，复制 HTML 到浏览器打开可看完整动画'
+  function thumbTag(kind) {
+    if (kind === 'latest')
+      return el('span', 'thumb-tag latest', '最新')
+    const tag = el('span', 'thumb-tag script', 'JS')
+    tag.title = '动画由脚本驱动：脚本画出的部分（例如随踏板运动的腿）在静态预览里看不到，点 ▶ 在新标签页播放完整动画'
     return tag
   }
 
@@ -663,9 +598,7 @@
             continue
           const item = entry.target
           stripVisibility.unobserve(item)
-          const accountId = item.dataset.accountId
-          const finishedAt = Number(item.dataset.finishedAt)
-          requestRun(accountId, finishedAt, false)
+          requestRun(item.dataset.accountId, Number(item.dataset.finishedAt))
         }
       }, { root: null, rootMargin: '200px' })
     : null
@@ -674,7 +607,7 @@
     if (stripVisibility)
       stripVisibility.observe(item)
     else
-      requestRun(accountId, run.finishedAt, false)
+      requestRun(accountId, run.finishedAt)
   }
 
   function thumbState(accountId, run) {
@@ -693,52 +626,56 @@
   }
 
   function createHistoryItem(account, run) {
-    const item = el('div', 'history-item')
+    const item = el('div', run.success ? 'history-item' : 'history-item failed')
     item.setAttribute('role', 'listitem')
     item.dataset.accountId = account.accountId
     item.dataset.finishedAt = String(run.finishedAt)
 
     const open = el('button', 'history-open')
     open.type = 'button'
-    open.title = run.success ? `${formatFull(run.finishedAt)}\n点击放大查看` : `${formatFull(run.finishedAt)}\n${run.error || '失败'}`
-    open.addEventListener('click', () => openPreview(account.accountId, run.finishedAt))
-    const box = el('span', 'history-thumb')
-    open.append(box)
+    open.title = run.success ? `${formatFull(run.finishedAt)}\n点击查看大图` : `${formatFull(run.finishedAt)}\n${run.error || '失败'}`
+    open.addEventListener('click', () => togglePreview(account.accountId, run.finishedAt))
+    open.append(el('span', 'history-thumb'))
 
     const foot = el('div', 'history-foot')
-    const time = el('span', 'history-time', formatClock(run.finishedAt))
-    const mark = run.success
+    foot.append(el('span', 'history-time', formatClock(run.finishedAt)))
+    foot.append(run.success
       ? el('span', 'history-stars', starText(run.score))
-      : el('span', 'history-failed', '失败')
-    foot.append(time, mark)
+      : el('span', 'history-failed', '失败'))
     if (run.success && run.hasHtml) {
-      const copy = el('button', 'copy-button small', '复制')
+      const play = el('button', 'icon-button')
+      play.type = 'button'
+      play.title = '在新标签页播放完整动画（包括脚本画出的部分）'
+      play.setAttribute('aria-label', '在新标签页播放')
+      play.append(ICONS.play())
+      play.addEventListener('click', () => playRun(account.accountId, run.finishedAt, play))
+      foot.append(play)
+      const copy = el('button', 'icon-button')
       copy.type = 'button'
-      copy.title = '复制这次生成的 HTML，粘贴到 .html 文件里用浏览器打开'
+      copy.title = '复制 HTML：粘贴到 .html 文件里用浏览器打开，可看完整动画'
+      copy.setAttribute('aria-label', '复制 HTML')
+      copy.append(ICONS.copy())
       copy.addEventListener('click', () => copyRun(account.accountId, run.finishedAt, copy))
       foot.append(copy)
     }
     item.append(open, foot)
-    return { item, box }
+    return item
   }
 
-  // 每个账号一行：卡片右侧直接列出历史结果，不用再点进预览
+  // 每个账号一行：直接列出历史结果，不用再点进预览
   function renderRowHistory(card) {
     const account = card.account
     const history = state.history.get(account.accountId)
     const runs = history && history.runs
     const strip = card.strip
-    card.historyCount.textContent = runs ? `共 ${runs.length} 次` : ''
-    if (!runs) {
+    card.historyCount.textContent = runs && runs.length ? `历史 ${runs.length} 次` : ''
+    if (!runs || !runs.length) {
       strip.dataset.signature = ''
-      const text = history && history.error ? `历史读取失败：${history.error}` : '加载历史…'
+      const text = !runs
+        ? (history && history.error ? `历史读取失败：${history.error}` : '加载历史…')
+        : '还没有检测记录'
       if (strip.textContent !== text)
         strip.replaceChildren(el('span', 'muted', text))
-      return
-    }
-    if (!runs.length) {
-      strip.dataset.signature = ''
-      strip.replaceChildren(el('span', 'muted', '还没有检测记录'))
       return
     }
     const signature = runs.map(run => `${run.finishedAt}${run.success ? 's' : 'f'}${run.hasHtml ? 'h' : ''}${run.score ?? ''}`).join(',')
@@ -749,13 +686,14 @@
           stripVisibility.unobserve(old)
       }
       strip.replaceChildren(...runs.map((run) => {
-        const { item } = createHistoryItem(account, run)
+        const item = createHistoryItem(account, run)
         if (run.success && run.hasHtml)
           watchItem(item, account.accountId, run)
         return item
       }))
     }
     const selected = state.preview && state.preview.accountId === account.accountId ? state.preview.finishedAt : null
+    const latestAt = runs.find(run => run.success) ? runs.find(run => run.success).finishedAt : null
     for (const item of strip.children) {
       const finishedAt = Number(item.dataset.finishedAt)
       const run = runs.find(candidate => candidate.finishedAt === finishedAt)
@@ -764,32 +702,38 @@
       item.classList.toggle('selected', finishedAt === selected)
       const status = thumbState(account.accountId, run)
       const cached = state.html.get(`${account.accountId}:${run.finishedAt}`)
-      const tag = `${status}|${cached && cached.scripted ? 'js' : ''}`
+      const latest = finishedAt === latestAt
+      // 状态标记只存短字符串，图片地址本身很长，不放进 DOM 属性
+      const tag = `${status.startsWith('data:') ? 'img' : status}|${cached && cached.scripted ? 'js' : ''}|${latest ? 'new' : ''}`
       if (item.dataset.state === tag)
         continue
       item.dataset.state = tag
       const box = item.querySelector('.history-thumb')
       if (status.startsWith('data:')) {
         const img = el('img')
-        img.alt = ''
+        img.alt = `${formatFull(run.finishedAt)} 生成的鹈鹕骑车画面`
         img.decoding = 'async'
         img.src = status
         box.replaceChildren(img)
         if (cached.scripted)
-          box.append(scriptTag())
+          box.append(thumbTag('script'))
       }
       else {
         // 缓存被淘汰后重新排队，滚到可视区域时再读
         if (status === 'missing')
           watchItem(item, account.accountId, run)
-        const text = { failed: '✗', gone: '已清理', missing: '…', loading: '…', error: '读取失败', nosvg: '无 SVG' }[status] || ''
+        const text = status === 'failed'
+          ? `✗ ${run.error || '失败'}`
+          : { gone: '结果已清理', missing: '…', loading: '…', error: '读取失败', nosvg: '没有 SVG' }[status] || ''
         box.replaceChildren(el('span', 'placeholder', text))
       }
+      if (latest)
+        box.append(thumbTag('latest'))
     }
   }
 
   // ---------- 复制 HTML ----------
-  // 插件页面运行在沙箱 iframe 里，Clipboard API 可能被拒绝，退回 execCommand，再不行就选中源码让管理员手动复制
+  // 插件页面运行在沙箱 iframe 里，Clipboard API 会被权限策略拒绝，退回 execCommand，再不行就选中源码让管理员手动复制
 
   async function copyText(text) {
     try {
@@ -823,15 +767,28 @@
     // 放进缓存：手动复制的退路要在「源码」里显示这份 HTML
     const current = state.html.get(key)
     if (!current || current.html == null)
-      state.html.set(key, { html: record.html, url: svgDataUrl(record.html), scripted: scriptDriven(record.html) })
+      state.html.set(key, htmlRecord(record.html))
     return record.html
   }
 
-  function flash(button, text) {
+  // 文字按钮换文字，图标按钮换颜色与提示
+  function flash(button, text, ok) {
+    clearTimeout(Number(button.dataset.timer))
+    if (button.classList.contains('icon-button')) {
+      const original = button.dataset.label || button.title
+      button.dataset.label = original
+      button.title = text
+      button.classList.toggle('done', ok)
+      button.classList.toggle('fail', !ok)
+      button.dataset.timer = String(setTimeout(() => {
+        button.title = original
+        button.classList.remove('done', 'fail')
+      }, 1600))
+      return
+    }
     const original = button.dataset.label || button.textContent
     button.dataset.label = original
     button.textContent = text
-    clearTimeout(Number(button.dataset.timer))
     button.dataset.timer = String(setTimeout(() => {
       button.textContent = original
     }, 1600))
@@ -843,16 +800,16 @@
       html = await runHtml(accountId, finishedAt)
     }
     catch (error) {
-      flash(button, '读取失败')
+      flash(button, '读取失败', false)
       showMessage(`读取 HTML 失败：${error.message}`)
       return
     }
     if (await copyText(html)) {
-      flash(button, '已复制')
+      flash(button, '已复制', true)
       return
     }
     // 浏览器不允许沙箱页面写剪贴板：打开源码并全选，管理员按 Ctrl+C 即可
-    flash(button, '请手动复制')
+    flash(button, '请手动复制', false)
     openPreview(accountId, finishedAt, 'source')
     requestAnimationFrame(() => selectSource())
   }
@@ -869,7 +826,68 @@
     $('preview-note').textContent = '浏览器不允许插件页面直接写剪贴板，源码已全选，请按 Ctrl+C（Mac 为 ⌘+C）复制'
   }
 
-  // ---------- 预览 ----------
+  // ---------- 新标签页播放 ----------
+  // 向宿主申请一次性回调地址：插件后端把模型的 HTML 放进沙箱内嵌框返回，宿主再加 sandbox 与禁止联网的 CSP，模型脚本能完整运行，但碰不到网关、也不能把标签页跳走。
+  // 宿主只允许直接打开 https 地址；http 部署或宿主拒绝时，把一次性链接显示出来让管理员自己打开
+
+  const PLAY_PATH = 'play'
+  const PLAY_TICKET_SECONDS = 300
+
+  async function playRun(accountId, finishedAt, button) {
+    hidePlayLink()
+    if (typeof host.callbackTicket !== 'function') {
+      flash(button, '当前网关版本不支持新标签页播放', false)
+      showMessage('当前网关版本不支持新标签页播放，请用复制 HTML 的方式查看')
+      return
+    }
+    let link
+    try {
+      const ticket = await host.callbackTicket({ path: PLAY_PATH, ttlSeconds: PLAY_TICKET_SECONDS })
+      const url = new URL(ticket.callbackUrl)
+      url.searchParams.set('accountId', accountId)
+      url.searchParams.set('finishedAt', String(finishedAt))
+      link = url.toString()
+    }
+    catch (error) {
+      flash(button, '生成播放链接失败', false)
+      showMessage(`生成播放链接失败：${error.message}`)
+      return
+    }
+    let reason = ''
+    if (link.startsWith('https:') && typeof host.openExternal === 'function') {
+      try {
+        // 宿主会弹出确认框，管理员点「打开」后在新标签页播放
+        await host.openExternal(link)
+        flash(button, '已打开确认框', true)
+        return
+      }
+      catch (error) {
+        reason = error.message
+      }
+    }
+    else if (!link.startsWith('https:')) {
+      reason = '网关只允许插件直接打开 https 地址，当前后台是 http 访问'
+    }
+    flash(button, '请手动打开链接', false)
+    openPreview(accountId, finishedAt)
+    showPlayLink(link, reason)
+  }
+
+  function showPlayLink(link, reason) {
+    const box = $('play-link')
+    $('play-link-reason').textContent = `${reason ? `${reason}。` : ''}复制下面的一次性链接，粘贴到浏览器地址栏打开（${PLAY_TICKET_SECONDS / 60} 分钟内有效，只能打开一次）`
+    $('play-link-url').value = link
+    box.hidden = false
+    $('play-link-url').select()
+  }
+
+  function hidePlayLink() {
+    $('play-link').hidden = true
+    $('play-link-url').value = ''
+  }
+
+  // ---------- 大图 ----------
+  // 在被点击的账号行下方就地展开，不跳回页面顶部
 
   function openPreview(accountId, finishedAt, tab) {
     const card = state.cards.get(accountId)
@@ -878,18 +896,45 @@
     const history = state.history.get(accountId)
     if (history && history.error)
       state.history.delete(accountId)
+    const previous = state.preview && state.cards.get(state.preview.accountId)
+    if (!state.preview || state.preview.accountId !== accountId || state.preview.finishedAt !== (finishedAt || null))
+      hidePlayLink()
     state.preview = {
       accountId,
       tab: tab || (state.preview ? state.preview.tab : 'image'),
       finishedAt: finishedAt || null,
     }
-    requestHtml(card.account)
+    const panel = $('preview')
+    if (panel.parentElement !== card.root)
+      card.root.append(panel)
     loadHistory(card.account)
     renderPreview()
-    for (const other of state.cards.values())
-      renderRowHistory(other)
-    $('preview').hidden = false
-    $('preview').scrollIntoView({ behavior: 'smooth', block: 'start' })
+    if (previous && previous !== card)
+      renderRowHistory(previous)
+    renderRowHistory(card)
+    panel.hidden = false
+    panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  }
+
+  // 收起时把面板放回账号列表上方：面板留在某一行里的话，那一行被筛选掉或删除时会带着它离开文档，之后就再也找不到它
+  function closePreview() {
+    const previous = state.preview && state.cards.get(state.preview.accountId)
+    state.preview = null
+    hidePlayLink()
+    const panel = $('preview')
+    panel.hidden = true
+    $('grid').before(panel)
+    if (previous)
+      renderRowHistory(previous)
+  }
+
+  // 再点一次已选中的那张就收起
+  function togglePreview(accountId, finishedAt) {
+    const preview = state.preview
+    if (preview && preview.accountId === accountId && preview.finishedAt === finishedAt && !$('preview').hidden)
+      closePreview()
+    else
+      openPreview(accountId, finishedAt)
   }
 
   function previewRun(account) {
@@ -914,8 +959,6 @@
     const account = card.account
     const { run, history } = previewRun(account)
 
-    const model = (run && run.model) || account.model
-    $('preview-title').textContent = `${account.name || account.accountId}${model ? ` · ${model}` : ''}`
     for (const button of document.querySelectorAll('#preview [data-tab]'))
       button.classList.toggle('active', button.dataset.tab === preview.tab)
 
@@ -929,6 +972,7 @@
     note.textContent = ''
     meta.textContent = ''
     copy.disabled = !(run && run.success && run.hasHtml)
+    $('preview-play').disabled = copy.disabled
 
     if (!run) {
       image.removeAttribute('src')
@@ -936,7 +980,10 @@
       note.textContent = history && history.loading ? '加载中…' : '该账号还没有检测结果'
       return
     }
+    const model = run.model || account.model
     const parts = [formatFull(run.finishedAt)]
+    if (model)
+      parts.push(model)
     if (run.success && run.score != null)
       parts.push(`${TIERS[run.score]} ${starText(run.score)}`)
     if (run.durationMs)
@@ -961,8 +1008,7 @@
       note.textContent = run.error || '这次检测的结果已被清理，只保留了评分'
       return
     }
-    const latest = run.finishedAt === account.lastSuccessAt
-    requestRun(account.accountId, run.finishedAt, latest)
+    requestRun(account.accountId, run.finishedAt)
     const cached = state.html.get(`${account.accountId}:${run.finishedAt}`)
     if (!cached || cached.loading) {
       image.removeAttribute('src')
@@ -988,7 +1034,7 @@
       note.textContent = '输出中没有可展示的 SVG，请查看源码'
     }
     if (cached.url && cached.scripted)
-      note.textContent = '该动画由脚本驱动；为安全起见预览不执行脚本，脚本画出的部分（例如随踏板运动的腿）这里看不到。点「复制 HTML」，粘贴成 .html 文件用浏览器打开即可看完整动画'
+      note.textContent = '该动画由脚本驱动：这里的静态画面不执行脚本，看不到脚本画出的部分（例如随踏板运动的腿）。点「新标签页播放」看完整动画'
   }
 
 
@@ -1145,11 +1191,21 @@
     $('save').addEventListener('click', saveSettings)
     $('clientKeyId').addEventListener('change', event => loadModels(event.target.value))
     $('run-all').addEventListener('click', () => runAccounts(null))
-    $('preview-close').addEventListener('click', () => {
-      state.preview = null
-      $('preview').hidden = true
-      for (const card of state.cards.values())
-        renderRowHistory(card)
+    $('preview-close').addEventListener('click', closePreview)
+    $('preview-play').addEventListener('click', () => {
+      const preview = state.preview
+      const card = preview && state.cards.get(preview.accountId)
+      if (!card)
+        return
+      const { run } = previewRun(card.account)
+      if (run && run.success && run.hasHtml)
+        playRun(preview.accountId, run.finishedAt, $('preview-play'))
+    })
+    $('play-link-copy').addEventListener('click', async () => {
+      const ok = await copyText($('play-link-url').value)
+      flash($('play-link-copy'), ok ? '已复制' : '请手动复制', ok)
+      if (!ok)
+        $('play-link-url').select()
     })
     $('preview-copy').addEventListener('click', () => {
       const preview = state.preview

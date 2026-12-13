@@ -11,15 +11,21 @@ use crate::{
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::management::{
-        ManagementPage, ManagementRegistration, ManagementRequest, ManagementResource,
-        ManagementResponse, ManagementRoute,
+        ManagementCallback, ManagementPage, ManagementRegistration, ManagementRequest,
+        ManagementResource, ManagementResponse, ManagementRoute,
     },
-    client::{TypedCall, TypedReply},
+    client::{HostClient, TypedCall, TypedReply},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 const JSON: &str = "application/json";
+const HTML: &str = "text/html; charset=utf-8";
+
+/// 「在新标签页播放」的一次性回调路径：宿主给响应加 `sandbox allow-scripts` 与禁止联网的 CSP，
+/// 插件再把模型的 HTML 放进沙箱内嵌框（见 [`play_page`]）。模型写的脚本可以完整运行，
+/// 但拿不到网关的登录态、接口和网络，也不能把标签页跳到别的网站
+pub const PLAY_PATH: &str = "play";
 
 pub fn registration() -> ManagementRegistration {
     let get = |path: &str| ManagementRoute {
@@ -58,7 +64,10 @@ pub fn registration() -> ManagementRegistration {
             entry: "web/index.html".to_owned(),
             icon: None,
         }],
-        callbacks: Vec::new(),
+        callbacks: vec![ManagementCallback {
+            path: PLAY_PATH.to_owned(),
+            response_content_types: vec![HTML.to_owned()],
+        }],
     }
 }
 
@@ -155,21 +164,7 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Reply {
             else {
                 return error(400, "缺少 finishedAt");
             };
-            let (record, _) = store::load::<Option<HtmlRecord>>(
-                &call.host,
-                RUNS_NS,
-                &run_key(&account_id, finished_at),
-            )
-            .await?;
-            let record = match record {
-                Some(record) => Some(record),
-                // 升级前的结果只存在「最近一次」记录里
-                None => store::load::<Option<HtmlRecord>>(&call.host, HTML_NS, &account_id)
-                    .await?
-                    .0
-                    .filter(|record| record.finished_at == finished_at),
-            };
-            match record {
+            match load_run(&call.host, &account_id, finished_at).await? {
                 Some(record) => respond(200, &record),
                 None => error(404, "这次检测的结果已不在保留范围内"),
             }
@@ -177,6 +172,98 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Reply {
         ("POST", "api/settings") => save_settings(call).await,
         ("POST", "api/run") => enqueue(call).await,
         _ => error(404, "接口不存在"),
+    }
+}
+
+/// 按完成时间读取某次检测的 HTML
+async fn load_run(
+    host: &HostClient,
+    account_id: &str,
+    finished_at: i64,
+) -> Result<Option<HtmlRecord>, PluginFault> {
+    let (record, _) =
+        store::load::<Option<HtmlRecord>>(host, RUNS_NS, &run_key(account_id, finished_at)).await?;
+    if record.is_some() {
+        return Ok(record);
+    }
+    // 升级前的结果只存在「最近一次」记录里
+    Ok(store::load::<Option<HtmlRecord>>(host, HTML_NS, account_id)
+        .await?
+        .0
+        .filter(|record| record.finished_at == finished_at))
+}
+
+fn html_reply(status: u16, body: String) -> Reply {
+    Ok(TypedReply::new(ManagementResponse {
+        status,
+        content_type: HTML.to_owned(),
+        headers: Vec::new(),
+    })
+    .with_payload(body.into_bytes()))
+}
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// 回调出错时给新标签页的说明页；只有固定文字和转义后的原因，没有脚本
+fn notice_page(message: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>账号智商检测</title>\
+         <style>body{{font:15px/1.6 system-ui,sans-serif;margin:0;display:grid;place-items:center;min-height:100vh;background:#eef3f9;color:#1f2733}}\
+         main{{background:#fff;border:1px solid #e3e8ef;border-radius:12px;padding:24px 28px;max-width:520px}}</style>\
+         </head><body><main><h1 style=\"font-size:18px;margin:0 0 8px\">无法播放这次检测</h1><p style=\"margin:0\">{}</p></main></body></html>",
+        escape_html(message)
+    )
+}
+
+/// 新标签页的外层页面：模型的 HTML 放进 `sandbox="allow-scripts"` 的内嵌框里运行。
+/// 宿主的 CSP 拦不住顶层页面跳转，模型脚本直接作为顶层页面运行时可以把标签页跳到外部网站；
+/// 放进内嵌框后，没有 allow-top-navigation 和 allow-popups，脚本跳不动外层页面、也开不了新窗口，
+/// 内嵌框自己的跳转又被宿主 CSP 的 `frame-src 'none'` 拦下。srcdoc 继承外层的 CSP，禁止联网照样生效
+fn play_page(model_html: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>鹈鹕骑车回放 · 账号智商检测</title>\
+         <style>html,body{{height:100%;margin:0}}body{{display:flex;flex-direction:column;background:#fff}}\
+         header{{flex:none;padding:6px 14px;font:13px/1.5 system-ui,sans-serif;background:#1a1e25;color:#c9d1dc}}\
+         iframe{{flex:1;width:100%;border:0;background:#fff}}</style>\
+         </head><body><header>账号智商检测 · 下面是模型生成的页面，已禁止联网、跳转和弹出窗口</header>\
+         <iframe sandbox=\"allow-scripts\" title=\"模型生成的页面\" srcdoc=\"{}\"></iframe></body></html>",
+        escape_html(model_html)
+    )
+}
+
+/// 一次性回调：返回某次检测生成的完整 HTML，供管理员在新标签页里看脚本驱动的完整动画。
+/// 宿主在调用前已校验并消费票据；这里只按查询参数读取结果，不写任何状态
+pub async fn callback(call: TypedCall<ManagementRequest>) -> Reply {
+    let request = &call.request;
+    if request.method != "GET" || request.path != PLAY_PATH {
+        return html_reply(404, notice_page("回调地址不存在"));
+    }
+    let Some(account_id) = query_param(&request.query, "accountId").filter(|id| !id.is_empty())
+    else {
+        return html_reply(400, notice_page("链接缺少账号参数，请回到插件页面重新点「播放」"));
+    };
+    let Some(finished_at) =
+        query_param(&request.query, "finishedAt").and_then(|value| value.parse::<i64>().ok())
+    else {
+        return html_reply(400, notice_page("链接缺少检测时间，请回到插件页面重新点「播放」"));
+    };
+    match load_run(&call.host, &account_id, finished_at).await {
+        Ok(Some(record)) => html_reply(200, play_page(&record.html)),
+        Ok(None) => html_reply(404, notice_page("这次检测的结果已不在保留范围内")),
+        Err(fault) => html_reply(502, notice_page(&describe_fault(&fault))),
     }
 }
 
@@ -313,4 +400,50 @@ async fn enqueue(call: &TypedCall<ManagementRequest>) -> Reply {
     })
     .await?;
     respond(200, &json!({ "queued": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registers_play_callback_as_html() {
+        let registration = registration();
+        assert_eq!(registration.callbacks.len(), 1);
+        assert_eq!(registration.callbacks[0].path, PLAY_PATH);
+        assert_eq!(registration.callbacks[0].response_content_types, vec![HTML.to_owned()]);
+    }
+
+    #[test]
+    fn notice_page_escapes_reason() {
+        let page = notice_page("<script>alert(1)</script> & \"x\"");
+        assert!(!page.contains("<script>"));
+        assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;x&quot;"));
+    }
+
+    #[test]
+    fn play_page_sandboxes_model_html() {
+        let model = "<!doctype html><script>top.location='https://evil.example/?a=1&b=2'</script>\
+                     <p title=\"x\">it's</p>";
+        let page = play_page(model);
+        // 模型的标记只能出现在 srcdoc 属性里，且属性值不会被提前闭合
+        assert!(!page.contains("<script"));
+        assert!(!page.contains("evil.example/?a=1&b"));
+        assert!(page.contains(
+            "srcdoc=\"&lt;!doctype html&gt;&lt;script&gt;top.location=&#39;https://evil.example/?a=1&amp;b=2&#39;&lt;/script&gt;\
+             &lt;p title=&quot;x&quot;&gt;it&#39;s&lt;/p&gt;\""
+        ));
+        assert_eq!(page.matches("<iframe ").count(), 1);
+        assert!(page.contains("<iframe sandbox=\"allow-scripts\" "));
+    }
+
+    #[test]
+    fn reads_play_parameters_next_to_state() {
+        let query = "state=abc.def&accountId=acct%5F01%2Bx&finishedAt=1765500000000";
+        assert_eq!(query_param(query, "accountId").as_deref(), Some("acct_01+x"));
+        assert_eq!(
+            query_param(query, "finishedAt").and_then(|value| value.parse::<i64>().ok()),
+            Some(1_765_500_000_000)
+        );
+    }
 }

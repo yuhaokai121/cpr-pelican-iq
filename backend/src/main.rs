@@ -28,6 +28,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )]))?;
     let plugin = PluginBuilder::from_json(include_bytes!("../../plugin.json"))?
         .management(management::registration(), management::handle)?
+        .on(methods::MANAGEMENT_CALLBACK, management::callback)?
         .on(methods::RECONCILE, reconcile::reconcile)?
         .build()?;
     session.run(plugin).await?;

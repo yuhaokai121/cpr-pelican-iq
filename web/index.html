@@ -85,22 +85,29 @@
 
       <p id="message" class="message" role="alert" hidden></p>
 
-      <section id="preview" class="panel preview" hidden aria-labelledby="preview-title">
+      <section id="preview" class="preview" hidden aria-label="大图预览">
         <div class="preview-head">
-          <strong id="preview-title"></strong>
+          <p id="preview-meta" class="preview-meta"></p>
           <div class="filters" role="group" aria-label="预览内容">
             <button class="chip active" data-tab="image" type="button">动画</button>
             <button class="chip" data-tab="source" type="button">源码</button>
           </div>
-          <button id="preview-copy" class="button copy-button" type="button" title="复制这次生成的 HTML，粘贴到 .html 文件里用浏览器打开">复制 HTML</button>
-          <button id="preview-close" class="icon-button" type="button" aria-label="关闭预览">✕</button>
+          <button id="preview-play" class="button primary" type="button" title="在新标签页播放完整动画（包括脚本画出的部分）">新标签页播放</button>
+          <button id="preview-copy" class="button" type="button" title="复制这次生成的 HTML，粘贴到 .html 文件里用浏览器打开">复制 HTML</button>
+          <button id="preview-close" class="icon-button" type="button" aria-label="收起大图" title="收起">✕</button>
         </div>
-        <p id="preview-meta" class="preview-meta"></p>
+        <div id="play-link" class="play-link" hidden>
+          <p id="play-link-reason"></p>
+          <div class="play-link-row">
+            <input id="play-link-url" type="text" readonly aria-label="一次性播放链接" />
+            <button id="play-link-copy" class="button" type="button">复制链接</button>
+          </div>
+        </div>
         <div class="preview-body">
           <img id="preview-image" alt="" />
           <pre id="preview-source" hidden></pre>
         </div>
-        <p id="preview-note" class="muted"></p>
+        <p id="preview-note" class="preview-note"></p>
       </section>
 
       <section id="grid" class="grid" aria-live="polite"></section>
