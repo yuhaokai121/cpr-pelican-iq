@@ -25,12 +25,15 @@ pub const MAX_HISTORY_LIMIT: u32 = 200;
 /// 单条 HTML 记录上限略小于清单里的 128 KiB，给 JSON 转义留余量
 pub const MAX_HTML_BYTES: usize = 100 * 1024;
 
-pub const DEFAULT_PROMPT: &str = "创建一个 HTML 页面，内容是用 SVG 绘制一个鹈鹕骑自行车的 2D 动画。";
+pub const DEFAULT_PROMPT: &str =
+    "创建一个 HTML 页面，内容是用 SVG 绘制一个鹈鹕骑自行车的 2D 动画。";
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -203,6 +206,140 @@ pub struct History {
     pub runs: Vec<RunMeta>,
 }
 
+/// 页面回放模型脚本时的保险丝，存在设置命名空间里
+pub const REPLAY_KEY: &str = "replay";
+
+/// 回放在页面主线程上运行。模型脚本如果用解释器拦不住的方式卡死或撑爆页面，每次打开页面都会重演。
+/// 所以页面开始回放一条记录前先在这里登记，下一条开始或这一批结束时撤销。
+/// 登记超过 20 秒仍未撤销的记录（页面卡死、崩溃，或恰好被关掉）记一次，同一条记满两次就不再自动回放；
+/// 之后某次顺利走完会清零。页面关闭本身也会记一次，所以要连续两次没走完才停，偶尔关页面不会误伤。
+/// 记过一次的登记不删，只标记：后台标签页被浏览器节流时一条可能要跑很久，它之后撤销登记时把这次误记清掉
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ReplayGuard {
+    /// 页面会话 → 正在回放的记录
+    pub pending: BTreeMap<String, PendingReplay>,
+    /// 记录键（`账号 ID:完成时间`）→ 没走完的次数
+    pub strikes: BTreeMap<String, Strike>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PendingReplay {
+    pub key: String,
+    pub since: i64,
+    /// 已经按超时记过一次
+    pub struck: bool,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Strike {
+    pub count: u8,
+    /// 最近一次记录的时间，计数表过长时先丢最早的
+    pub at: i64,
+}
+
+impl ReplayGuard {
+    pub const STALE_MS: i64 = 20_000;
+    pub const BLOCK_AFTER: u8 = 2;
+    /// 记过一次的登记保留一天，原会话一直没回来就丢掉
+    const EXPIRE_MS: i64 = 24 * 60 * 60 * 1000;
+    const MAX_SESSIONS: usize = 8;
+    /// 设置命名空间单条上限 64 KiB：记录键按 JSON 转义后不超过 200 字节，计数表限制条数
+    const MAX_STRIKES: usize = 150;
+    pub const MAX_KEY_JSON_BYTES: usize = 200;
+
+    pub fn blocked(&self, key: &str) -> bool {
+        self.strikes
+            .get(key)
+            .is_some_and(|strike| strike.count >= Self::BLOCK_AFTER)
+    }
+
+    /// `session` 为页面本次打开时生成的随机串；`key` 为即将回放的记录，`None` 表示这一批回放结束。
+    /// 已停用的记录不会登记，页面据此跳过
+    pub fn begin(&mut self, session: &str, key: Option<&str>, now: i64) {
+        // 同一会话开始下一条或结束：上一条顺利走完，这条记录之前的计数（包括别的会话因它超时记下的）都清掉
+        if let Some(done) = self.pending.remove(session) {
+            self.strikes.remove(&done.key);
+            self.pending
+                .retain(|_, pending| !(pending.struck && pending.key == done.key));
+        }
+        let mut struck_now = Vec::new();
+        self.pending.retain(|_, pending| {
+            !(pending.struck && now.saturating_sub(pending.since) > Self::EXPIRE_MS)
+        });
+        for pending in self.pending.values_mut() {
+            if !pending.struck && now.saturating_sub(pending.since) > Self::STALE_MS {
+                pending.struck = true;
+                struck_now.push(pending.key.clone());
+            }
+        }
+        for key in struck_now.iter().cloned() {
+            self.strike(key, now);
+        }
+        if let Some(key) = key.filter(|key| !self.blocked(key)) {
+            self.pending.insert(
+                session.to_owned(),
+                PendingReplay {
+                    key: key.to_owned(),
+                    since: now,
+                    struck: false,
+                },
+            );
+        }
+        // 会话过多时先丢已记过的，再丢最早登记的（多半已经不在了，按没走完处理）
+        while self.pending.len() > Self::MAX_SESSIONS {
+            let Some(oldest) = self
+                .pending
+                .iter()
+                .min_by_key(|(_, pending)| (!pending.struck, pending.since))
+                .map(|(session, _)| session.clone())
+            else {
+                break;
+            };
+            if let Some(pending) = self.pending.remove(&oldest) {
+                if !pending.struck {
+                    struck_now.push(pending.key.clone());
+                    self.strike(pending.key, now);
+                }
+            }
+        }
+        // 计数表过长时先丢最早的、只记了一次的；这次刚记的不丢
+        while self.strikes.len() > Self::MAX_STRIKES {
+            let victim = self
+                .strikes
+                .iter()
+                .filter(|(key, _)| !struck_now.contains(key))
+                .min_by_key(|(_, strike)| (strike.count >= Self::BLOCK_AFTER, strike.at))
+                .map(|(key, _)| key.clone());
+            match victim {
+                Some(key) => {
+                    self.strikes.remove(&key);
+                }
+                None => {
+                    self.strikes.pop_first();
+                }
+            }
+        }
+    }
+
+    fn strike(&mut self, key: String, now: i64) {
+        let strike = self.strikes.entry(key).or_default();
+        strike.count = strike.count.saturating_add(1);
+        strike.at = now;
+    }
+
+    /// 其他会话正在回放的记录：那个页面可能正卡在这里，本次放到最后
+    pub fn others(&self, session: &str) -> Vec<&str> {
+        self.pending
+            .iter()
+            .filter(|(other, _)| other.as_str() != session)
+            .map(|(_, pending)| pending.key.as_str())
+            .collect()
+    }
+}
+
 pub fn run_key(account_id: &str, finished_at: i64) -> String {
     format!("{account_id}:{finished_at}")
 }
@@ -319,7 +456,9 @@ pub async fn record_run(
     let mut evicted = Vec::new();
     update::<History, _>(host, HISTORY_NS, account_id, |history| {
         evicted.clear();
-        history.runs.retain(|run| run.finished_at != meta.finished_at);
+        history
+            .runs
+            .retain(|run| run.finished_at != meta.finished_at);
         history.runs.push(meta.clone());
         history.runs.sort_by_key(|run| run.finished_at);
         let excess = history.runs.len().saturating_sub(limit);
@@ -380,5 +519,139 @@ async fn evict_oldest_html(host: &HostClient, account_id: &str) -> Result<bool, 
             Ok(true)
         }
         None => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn count(guard: &ReplayGuard, key: &str) -> Option<u8> {
+        guard.strikes.get(key).map(|strike| strike.count)
+    }
+
+    #[test]
+    fn replay_guard_blocks_after_two_unfinished_replays() {
+        let mut guard = ReplayGuard::default();
+        guard.begin("s1", None, 0);
+        guard.begin("s1", Some("a:1"), 1_000);
+        // 页面卡死后重开：上次的登记还新，先不算，但会排到最后
+        guard.begin("s2", None, 5_000);
+        assert_eq!(guard.others("s2"), vec!["a:1"]);
+        assert!(guard.strikes.is_empty());
+        guard.begin("s2", Some("b:1"), 30_000);
+        assert_eq!(count(&guard, "a:1"), Some(1));
+        guard.begin("s2", Some("a:1"), 31_000);
+        assert!(guard.strikes.get("b:1").is_none());
+        // 又卡在 a:1
+        guard.begin("s3", None, 60_000);
+        assert!(guard.blocked("a:1"));
+        // 已停用的记录不再登记
+        guard.begin("s3", Some("a:1"), 61_000);
+        assert!(!guard.pending.contains_key("s3"));
+    }
+
+    #[test]
+    fn replay_guard_clears_after_a_finished_replay() {
+        let mut guard = ReplayGuard::default();
+        guard.begin("s1", Some("a:1"), 0);
+        // 页面在回放途中被关掉
+        guard.begin("s2", Some("c:1"), 25_000);
+        assert_eq!(count(&guard, "a:1"), Some(1));
+        guard.begin("s2", Some("a:1"), 26_000);
+        guard.begin("s2", None, 27_000);
+        assert!(guard.strikes.is_empty());
+        assert!(guard.pending.is_empty());
+    }
+
+    #[test]
+    fn replay_guard_forgives_slow_background_pages() {
+        // 后台标签页被节流，一条要跑 40 秒；期间另一个页面登记，把它记了一次
+        let mut guard = ReplayGuard::default();
+        for round in 0..3 {
+            let base = round * 100_000;
+            guard.begin("slow", Some("a:1"), base);
+            guard.begin("other", Some("b:1"), base + 25_000);
+            assert_eq!(count(&guard, "a:1"), Some(1));
+            guard.begin("other", None, base + 26_000);
+            // 慢页面终于走完
+            guard.begin("slow", None, base + 40_000);
+            assert!(guard.strikes.is_empty(), "第 {round} 轮");
+            assert!(!guard.blocked("a:1"));
+        }
+        assert!(guard.pending.is_empty());
+    }
+
+    #[test]
+    fn replay_guard_expires_abandoned_marks() {
+        let mut guard = ReplayGuard::default();
+        guard.begin("gone", Some("a:1"), 0);
+        guard.begin("s2", None, 30_000);
+        assert!(guard.pending.contains_key("gone"));
+        guard.begin("s2", None, 30_000 + 25 * 60 * 60 * 1000);
+        assert!(guard.pending.is_empty());
+        // 计数保留，下次再卡住就停用
+        assert_eq!(count(&guard, "a:1"), Some(1));
+    }
+
+    #[test]
+    fn replay_guard_tolerates_two_live_pages() {
+        let mut guard = ReplayGuard::default();
+        for step in 0..20 {
+            let now = step * 1_000;
+            guard.begin("s1", Some(&format!("a:{step}")), now);
+            guard.begin("s2", Some(&format!("b:{step}")), now + 500);
+        }
+        assert!(guard.strikes.is_empty());
+        assert_eq!(guard.pending.len(), 2);
+    }
+
+    #[test]
+    fn replay_guard_stays_small() {
+        let mut guard = ReplayGuard::default();
+        for step in 0..400 {
+            guard.begin(
+                &format!("s{step}"),
+                Some(&format!("k:{step}")),
+                step * 30_000,
+            );
+        }
+        assert!(guard.pending.len() <= 8);
+        assert!(guard.strikes.len() <= 150);
+    }
+
+    #[test]
+    fn replay_guard_trim_keeps_the_newest_strike() {
+        let mut guard = ReplayGuard::default();
+        for index in 0..150 {
+            guard.strikes.insert(
+                format!("old:{index}"),
+                Strike {
+                    count: 1,
+                    at: index,
+                },
+            );
+        }
+        // 键排在最前、刚记下的这一次不能被裁掉
+        guard.begin("s1", Some("a:1"), 1_000);
+        guard.begin("s2", None, 30_000);
+        assert_eq!(count(&guard, "a:1"), Some(1));
+        assert!(guard.strikes.get("old:0").is_none());
+        guard.begin("s3", Some("a:1"), 31_000);
+        guard.begin("s4", None, 60_000);
+        assert!(guard.blocked("a:1"));
+        assert!(guard.strikes.len() <= 150);
+    }
+
+    #[test]
+    fn replay_guard_fits_the_state_limit() {
+        let mut guard = ReplayGuard::default();
+        let key = "\\".repeat(ReplayGuard::MAX_KEY_JSON_BYTES / 2 - 1);
+        for step in 0..400 {
+            let key = format!("{}{step:05}", &key[..key.len() - 6]);
+            guard.begin(&format!("{step:064}"), Some(&key), step * 30_000);
+        }
+        let bytes = serde_json::to_vec(&guard).expect("json").len();
+        assert!(bytes < 64 * 1024, "{bytes}");
     }
 }

@@ -598,6 +598,19 @@ textarea {
   cursor: help;
 }
 
+/* 回放状态：进行中半透明，录到了绿色，没回放成功橙色 */
+.thumb-tag.script.pending {
+  opacity: 0.6;
+}
+
+.thumb-tag.script.ok {
+  background: rgba(22, 128, 61, 0.85);
+}
+
+.thumb-tag.script.warn {
+  background: rgba(194, 65, 12, 0.85);
+}
+
 .history-foot {
   display: flex;
   align-items: center;

@@ -4,9 +4,9 @@ use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::host::{
         AUTH_LIST, AuthListRequest, AuthListResult, AuthRuntimeAccount, KeyListRequest, LOG,
-        LogLevel, LogRequest, MODELS_LIST, ModelListRequest, ModelListResult, STATE_DELETE, STATE_GET,
-        STATE_PUT, StateDeleteRequest, StateDeleteResult, StateGetRequest, StateGetResult,
-        StatePutRequest, StatePutResult,
+        LogLevel, LogRequest, MODELS_LIST, ModelListRequest, ModelListResult, STATE_DELETE,
+        STATE_GET, STATE_PUT, StateDeleteRequest, StateDeleteResult, StateGetRequest,
+        StateGetResult, StatePutRequest, StatePutResult,
     },
     client::{HostClient, SessionError},
 };
@@ -150,7 +150,10 @@ pub async fn list_keys(host: &HostClient) -> Result<Vec<KeyOption>, PluginFault>
     }
 }
 
-pub async fn list_models(host: &HostClient, client_key_id: &str) -> Result<Vec<String>, PluginFault> {
+pub async fn list_models(
+    host: &HostClient,
+    client_key_id: &str,
+) -> Result<Vec<String>, PluginFault> {
     let result: ModelListResult = metadata(
         host,
         MODELS_LIST,

@@ -5,6 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>账号智商检测</title>
     <link rel="stylesheet" href="./app.css" />
+    <script defer src="./vendor/acorn.js"></script>
+    <script defer src="./preview.js"></script>
+    <script defer src="./replay.js"></script>
     <script defer src="./app.js"></script>
   </head>
   <body>
@@ -89,7 +92,7 @@
         <div class="preview-head">
           <p id="preview-meta" class="preview-meta"></p>
           <div class="filters" role="group" aria-label="预览内容">
-            <button class="chip active" data-tab="image" type="button">动画</button>
+            <button class="chip active" data-tab="image" type="button">画面</button>
             <button class="chip" data-tab="source" type="button">源码</button>
           </div>
           <button id="preview-play" class="button primary" type="button" title="在新标签页播放完整动画（包括脚本画出的部分）">新标签页播放</button>

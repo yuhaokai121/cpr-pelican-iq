@@ -25,7 +25,10 @@
   "resources": {
     "web/index.html": "text/html",
     "web/app.js": "text/javascript",
-    "web/app.css": "text/css"
+    "web/app.css": "text/css",
+    "web/preview.js": "text/javascript",
+    "web/replay.js": "text/javascript",
+    "web/vendor/acorn.js": "text/javascript"
   },
   "state": [
     {

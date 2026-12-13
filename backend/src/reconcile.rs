@@ -63,13 +63,14 @@ pub async fn reconcile(call: TypedCall<Empty>) -> Result<TypedReply<Empty>, Plug
                 entry.name.clone_from(&account.name);
                 entry.email.clone_from(&account.email);
                 entry.plan_type.clone_from(&account.plan_type);
-                entry.authentication_kind.clone_from(&account.authentication_kind);
+                entry
+                    .authentication_kind
+                    .clone_from(&account.authentication_kind);
                 if entry.status == Status::Running {
                     entry.status = Status::Failed;
                     entry.error = Some("检测被中断（插件重启或超出维护预算）".to_owned());
                 }
-                if account.enabled
-                    && (queue.all || queue.account_ids.contains(&account.account_id))
+                if account.enabled && (queue.all || queue.account_ids.contains(&account.account_id))
                 {
                     entry.forced = true;
                 }

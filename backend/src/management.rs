@@ -3,9 +3,9 @@
 use crate::{
     host::{describe_fault, list_accounts, list_keys, list_models},
     store::{
-        self, Entry, HISTORY_NS, HTML_NS, History, HtmlRecord, QUEUE_KEY, Queue, RUNS_NS,
-        RunMeta, SETTINGS_KEY, SETTINGS_NS, SUMMARY_KEY, SUMMARY_NS, Settings, Status, Summary,
-        now_ms, run_key,
+        self, Entry, HISTORY_NS, HTML_NS, History, HtmlRecord, QUEUE_KEY, Queue, REPLAY_KEY,
+        RUNS_NS, ReplayGuard, RunMeta, SETTINGS_KEY, SETTINGS_NS, SUMMARY_KEY, SUMMARY_NS,
+        Settings, Status, Summary, now_ms, run_key,
     },
 };
 use gateway_plugin_sdk::{
@@ -49,14 +49,22 @@ pub fn registration() -> ManagementRegistration {
             get("api/run-html"),
             post("api/settings"),
             post("api/run"),
+            post("api/replay-guard"),
         ],
-        resources: ["web/index.html", "web/app.js", "web/app.css"]
-            .into_iter()
-            .map(|path| ManagementResource {
-                path: path.to_owned(),
-                public: false,
-            })
-            .collect(),
+        resources: [
+            "web/index.html",
+            "web/app.js",
+            "web/app.css",
+            "web/preview.js",
+            "web/replay.js",
+            "web/vendor/acorn.js",
+        ]
+        .into_iter()
+        .map(|path| ManagementResource {
+            path: path.to_owned(),
+            public: false,
+        })
+        .collect(),
         pages: vec![ManagementPage {
             id: "pelican-iq".to_owned(),
             title: "账号智商检测".to_owned(),
@@ -74,8 +82,8 @@ pub fn registration() -> ManagementRegistration {
 type Reply = Result<TypedReply<ManagementResponse>, PluginFault>;
 
 fn respond(status: u16, body: &impl Serialize) -> Reply {
-    let payload = serde_json::to_vec(body)
-        .map_err(|_| PluginFault::new(ErrorCode::Fault, "响应编码失败"))?;
+    let payload =
+        serde_json::to_vec(body).map_err(|_| PluginFault::new(ErrorCode::Fault, "响应编码失败"))?;
     Ok(TypedReply::new(ManagementResponse {
         status,
         content_type: JSON.to_owned(),
@@ -132,11 +140,15 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Reply {
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "api/overview") => overview(call).await,
         ("GET", "api/models") => {
-            let Some(key) = query_param(&request.query, "clientKeyId").filter(|key| !key.is_empty())
+            let Some(key) =
+                query_param(&request.query, "clientKeyId").filter(|key| !key.is_empty())
             else {
                 return error(400, "缺少 clientKeyId");
             };
-            respond(200, &json!({ "models": list_models(&call.host, &key).await? }))
+            respond(
+                200,
+                &json!({ "models": list_models(&call.host, &key).await? }),
+            )
         }
         ("GET", "api/html") => {
             let Some(account_id) = query_param(&request.query, "accountId") else {
@@ -171,6 +183,7 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Reply {
         }
         ("POST", "api/settings") => save_settings(call).await,
         ("POST", "api/run") => enqueue(call).await,
+        ("POST", "api/replay-guard") => replay_guard(call).await,
         _ => error(404, "接口不存在"),
     }
 }
@@ -253,12 +266,18 @@ pub async fn callback(call: TypedCall<ManagementRequest>) -> Reply {
     }
     let Some(account_id) = query_param(&request.query, "accountId").filter(|id| !id.is_empty())
     else {
-        return html_reply(400, notice_page("链接缺少账号参数，请回到插件页面重新点「播放」"));
+        return html_reply(
+            400,
+            notice_page("链接缺少账号参数，请回到插件页面重新点「播放」"),
+        );
     };
     let Some(finished_at) =
         query_param(&request.query, "finishedAt").and_then(|value| value.parse::<i64>().ok())
     else {
-        return html_reply(400, notice_page("链接缺少检测时间，请回到插件页面重新点「播放」"));
+        return html_reply(
+            400,
+            notice_page("链接缺少检测时间，请回到插件页面重新点「播放」"),
+        );
     };
     match load_run(&call.host, &account_id, finished_at).await {
         Ok(Some(record)) => html_reply(200, play_page(&record.html)),
@@ -298,7 +317,9 @@ async fn overview(call: &TypedCall<ManagementRequest>) -> Reply {
             entry.name.clone_from(&account.name);
             entry.email.clone_from(&account.email);
             entry.plan_type.clone_from(&account.plan_type);
-            entry.authentication_kind.clone_from(&account.authentication_kind);
+            entry
+                .authentication_kind
+                .clone_from(&account.authentication_kind);
             if account.enabled
                 && entry.status != Status::Running
                 && (queue.all || queue.account_ids.contains(&account.account_id))
@@ -402,16 +423,85 @@ async fn enqueue(call: &TypedCall<ManagementRequest>) -> Reply {
     respond(200, &json!({ "queued": true }))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplayGuardRequest {
+    session: String,
+    #[serde(default)]
+    key: Option<String>,
+}
+
+/// 页面回放脚本前后的登记，见 [`ReplayGuard`]
+async fn replay_guard(call: &TypedCall<ManagementRequest>) -> Reply {
+    let request: ReplayGuardRequest = match serde_json::from_slice(&call.payload) {
+        Ok(request) => request,
+        Err(_) => return error(400, "请求格式无效"),
+    };
+    if request.session.is_empty()
+        || request.session.len() > 64
+        || request.key.as_ref().is_some_and(|key| {
+            // 按 JSON 转义后的长度算，存储记录才有确定的上限
+            key.is_empty()
+                || serde_json::to_string(key)
+                    .map_or(true, |json| json.len() > ReplayGuard::MAX_KEY_JSON_BYTES)
+        })
+    {
+        return error(400, "请求格式无效");
+    }
+    let now = now_ms();
+    let guard = store::update::<ReplayGuard, _>(&call.host, SETTINGS_NS, REPLAY_KEY, |guard| {
+        guard.begin(&request.session, request.key.as_deref(), now);
+    })
+    .await?;
+    let blocked: Vec<&str> = guard
+        .strikes
+        .iter()
+        .filter(|(key, _)| guard.blocked(key))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    let suspect: Vec<&str> = guard
+        .strikes
+        .iter()
+        .filter(|(key, _)| !guard.blocked(key))
+        .map(|(key, _)| key.as_str())
+        .chain(guard.others(&request.session))
+        .collect();
+    respond(200, &json!({ "blocked": blocked, "suspect": suspect }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registers_replay_resources_in_manifest() {
+        let registration = registration();
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../plugin.json")).expect("plugin.json");
+        for resource in &registration.resources {
+            assert!(
+                manifest["resources"][&resource.path].is_string(),
+                "{} 未写入 plugin.json",
+                resource.path
+            );
+        }
+        assert!(
+            registration
+                .routes
+                .iter()
+                .any(|route| route.path == "api/replay-guard")
+        );
+    }
 
     #[test]
     fn registers_play_callback_as_html() {
         let registration = registration();
         assert_eq!(registration.callbacks.len(), 1);
         assert_eq!(registration.callbacks[0].path, PLAY_PATH);
-        assert_eq!(registration.callbacks[0].response_content_types, vec![HTML.to_owned()]);
+        assert_eq!(
+            registration.callbacks[0].response_content_types,
+            vec![HTML.to_owned()]
+        );
     }
 
     #[test]
@@ -440,7 +530,10 @@ mod tests {
     #[test]
     fn reads_play_parameters_next_to_state() {
         let query = "state=abc.def&accountId=acct%5F01%2Bx&finishedAt=1765500000000";
-        assert_eq!(query_param(query, "accountId").as_deref(), Some("acct_01+x"));
+        assert_eq!(
+            query_param(query, "accountId").as_deref(),
+            Some("acct_01+x")
+        );
         assert_eq!(
             query_param(query, "finishedAt").and_then(|value| value.parse::<i64>().ok()),
             Some(1_765_500_000_000)

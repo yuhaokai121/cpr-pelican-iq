@@ -23,7 +23,24 @@
     htmlQueue: [],
     htmlActive: 0,
     preview: null,
+    previewKey: null,
     pollTimer: 0,
+    replay: {
+      session: '',
+      ready: false,
+      disabled: '',
+      blocked: new Set(),
+      suspect: new Set(),
+      queue: [],
+      active: null,
+      registered: false,
+      bytes: 0,
+      // 登记请求按顺序发出，后发的不会先到后端
+      guardChain: Promise.resolve(),
+      // 登记暂时失败的原因，稍后自动重试
+      offline: '',
+      retryMs: 0,
+    },
   }
 
   // ---------- 宿主桥 ----------
@@ -129,162 +146,18 @@
     copy: () => icon([['rect', { x: '9', y: '9', width: '11', height: '11', rx: '2' }], ['path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }]]),
   }
 
-  // ---------- 生成结果 → 可安全展示的 SVG 图片 ----------
-  // 页面禁止 iframe，也不能执行模型写的脚本（它会拿到宿主桥）；把模型输出做成 data URL 图片：
-  // 图片模式下 SMIL 与 CSS 动画照常播放，脚本不会执行
+  // ---------- 生成结果 → 静态图片 ----------
+  // 页面禁止 iframe，也不能执行模型写的脚本（它会拿到宿主桥）；preview.js 把输出里的 SVG 按白名单重建成静态图片，
+  // 去掉动画、滤镜与重选择器，元素数、嵌套深度都有上限，避免浏览器画这张图时卡住页面
 
-  const XHTML_NS = 'http://www.w3.org/1999/xhtml'
-
-  function stripUnsafe(root) {
-    for (const node of root.querySelectorAll('script, iframe, object, embed, frame, frameset, meta, link, base, form, audio, video, foreignObject'))
-      node.remove()
-    for (const node of [root, ...root.querySelectorAll('*')]) {
-      for (const attr of [...node.attributes]) {
-        const name = attr.name.toLowerCase()
-        const value = attr.value.trim().toLowerCase()
-        if (name.startsWith('on') || ((name === 'href' || name.endsWith(':href') || name === 'src') && !value.startsWith('#') && !value.startsWith('data:image/')))
-          node.removeAttributeNode(attr)
-      }
-    }
+  function previewOf(html) {
+    if (!window.PelicanPreview)
+      return { url: null, reason: '预览脚本没有加载' }
+    return window.PelicanPreview.fromHtml(html)
   }
 
-  // foreignObject 里不能再嵌 <html>/<body>：html 换成 div[data-html]，body 换成 div[data-body]，
-  // 选择器里的 html、body、:root 对应改写；不能让页面样式落到外层 <svg> 上，否则会改变图片尺寸
-  function rewriteSelector(selector) {
-    return selector
-      .replace(/:root\b/gi, '[data-html]')
-      .replace(/(^|[\s,>+~(&])html(?=$|[\s,.:#[>+~)])/gi, '$1[data-html]')
-      .replace(/(^|[\s,>+~(&])body(?=$|[\s,.:#[>+~)])/gi, '$1[data-body]')
-  }
-
-  // 用浏览器的 CSS 解析器只改写选择器，属性值、字符串、@keyframes 名称都不会被误改；
-  // 不支持可构造样式表的浏览器退回整段正则改写
-  function rewriteCss(css) {
-    if (typeof CSSStyleSheet === 'function') {
-      try {
-        const sheet = new CSSStyleSheet()
-        sheet.replaceSync(css)
-        const walk = (rules) => {
-          for (const rule of rules) {
-            if (rule instanceof CSSStyleRule)
-              rule.selectorText = rewriteSelector(rule.selectorText)
-            if (rule.cssRules && !(rule instanceof CSSKeyframesRule))
-              walk(rule.cssRules)
-          }
-        }
-        walk(sheet.cssRules)
-        return [...sheet.cssRules].map(rule => rule.cssText).join('\n')
-      }
-      catch {}
-    }
-    return css
-      .replace(/:root\b/gi, '[data-html]')
-      .replace(/(^|[\s,>+~({}/])html(?=[\s,.:#[>+~{)])/gi, '$1[data-html]')
-      .replace(/(^|[\s,>+~({}/])body(?=[\s,.:#[>+~{)])/gi, '$1[data-body]')
-  }
-
-  // 图片的画布尺寸：优先 viewBox，其次数字 width/height，默认 800×600
-  function canvasSize(svg) {
-    const box = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number)
-    if (box.length === 4 && box[2] > 0 && box[3] > 0)
-      return { width: box[2], height: box[3] }
-    const width = Number.parseFloat(svg.getAttribute('width'))
-    const height = Number.parseFloat(svg.getAttribute('height'))
-    if (width > 0 && height > 0 && !/%/.test(svg.getAttribute('width') + svg.getAttribute('height'))) {
-      svg.setAttribute('viewBox', `0 0 ${width} ${height}`)
-      return { width, height }
-    }
-    return { width: 800, height: 600 }
-  }
-
-  // 用浏览器宽容的 HTML 解析器读模型输出，取出最大的那张顶层 <svg>，去掉脚本与事件属性；
-  // 把 svg 连同它在页面里的祖先链（html/body/外层 div，只保留属性，不带兄弟内容）
-  // 放进 foreignObject，页面里依赖外层的 CSS（body 上的变量、.stage .leg 这类选择器）照常生效。
-  // 图片模式下 SMIL 与 CSS 动画照常播放，脚本不会执行
-  function svgDataUrl(html) {
-    try {
-      return buildSvgDataUrl(new DOMParser().parseFromString(html, 'text/html'))
-    }
-    catch {
-      return null
-    }
-  }
-
-  function buildSvgDataUrl(doc) {
-    const all = [...doc.querySelectorAll('svg')]
-    const candidates = all.filter(node => !node.parentElement || !node.parentElement.closest('svg'))
-    if (!candidates.length)
-      return null
-    const svg = candidates.reduce((best, node) =>
-      node.getElementsByTagName('*').length > best.getElementsByTagName('*').length ? node : best)
-
-    // 其他 svg 里的 <defs>/<symbol> 可能被 <use> 或渐变引用，一并带上
-    const shared = []
-    for (const other of candidates) {
-      if (other !== svg)
-        shared.push(...other.querySelectorAll('defs, symbol'))
-    }
-    if (shared.length) {
-      const defs = doc.createElementNS(SVG_NS, 'defs')
-      for (const node of shared)
-        defs.append(node.cloneNode(true))
-      svg.insertBefore(defs, svg.firstChild)
-    }
-    stripUnsafe(svg)
-
-    const { width, height } = canvasSize(svg)
-    const css = [...doc.querySelectorAll('style')]
-      .filter(node => !svg.contains(node))
-      .map(node => node.textContent)
-      .join('\n')
-
-    // 祖先链：每层只保留 id/class/style 等属性，强制铺满画布、去掉排版偏移
-    // 包括 svg 本身：页面常给 svg 写 transform/max-width 来排版，带进图片会放大、偏移或裁切画面
-    const FILL = 'display:block!important;position:static!important;width:100%!important;height:100%!important;min-width:0!important;min-height:0!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;border:0!important;transform:none!important;overflow:hidden!important;'
-    let inner = svg
-    inner.setAttribute('style', `${inner.getAttribute('style') || ''};${FILL}`)
-    if (inner.getAttribute('preserveAspectRatio'))
-      inner.setAttribute('preserveAspectRatio', inner.getAttribute('preserveAspectRatio').replace(/slice/, 'meet'))
-    for (let parent = svg.parentElement; parent && parent !== doc.documentElement; parent = parent.parentElement) {
-      const shell = doc.createElementNS(XHTML_NS, parent.localName === 'body' ? 'div' : parent.localName)
-      for (const attr of parent.attributes) {
-        if (!attr.name.toLowerCase().startsWith('on'))
-          shell.setAttribute(attr.name, attr.value)
-      }
-      if (parent.localName === 'body')
-        shell.setAttribute('data-body', '')
-      shell.setAttribute('style', `${shell.getAttribute('style') || ''};${FILL}`)
-      shell.append(inner)
-      inner = shell
-    }
-    const rewritten = rewriteCss(css)
-
-    const outer = doc.createElementNS(SVG_NS, 'svg')
-    outer.setAttribute('viewBox', `0 0 ${width} ${height}`)
-    outer.setAttribute('width', String(width))
-    outer.setAttribute('height', String(height))
-    const object = doc.createElementNS(SVG_NS, 'foreignObject')
-    object.setAttribute('width', '100%')
-    object.setAttribute('height', '100%')
-    const wrap = doc.createElementNS(XHTML_NS, 'div')
-    for (const attr of doc.documentElement.attributes) {
-      if (!attr.name.toLowerCase().startsWith('on'))
-        wrap.setAttribute(attr.name, attr.value)
-    }
-    wrap.setAttribute('data-html', '')
-    wrap.setAttribute('style', `${wrap.getAttribute('style') || ''};${FILL}`)
-    const style = doc.createElementNS(XHTML_NS, 'style')
-    style.textContent = rewritten
-    wrap.append(style, inner)
-    object.append(wrap)
-    outer.append(object)
-
-    const xml = new XMLSerializer().serializeToString(outer)
-    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(xml)}`
-  }
-
-  function scriptDriven(html) {
-    return /requestanimationframe|setinterval|\.animate\(/i.test(html)
+  function hasScript(html) {
+    return /<script\b/i.test(html)
   }
 
   // ---------- HTML 按需加载 ----------
@@ -301,15 +174,216 @@
     for (const [old, value] of state.html) {
       if (state.html.size <= HTML_CACHE_LIMIT)
         break
-      if (!value.loading)
+      if (!value.loading) {
+        if (value.replay && value.replay.url)
+          state.replay.bytes -= value.replay.url.length
         state.html.delete(old)
+      }
     }
     state.htmlQueue.push({ key, accountId, finishedAt })
     pumpHtml()
   }
 
   function htmlRecord(html) {
-    return { html, url: svgDataUrl(html), scripted: scriptDriven(html) }
+    const preview = previewOf(html)
+    return { html, url: preview.url, reason: preview.reason, scripted: hasScript(html), replay: null }
+  }
+
+  // 有脚本运行后截取的画面时用它，否则用只含静态部分的画面
+  function displayUrl(record) {
+    return (record.replay && record.replay.url) || record.url
+  }
+
+  // ---------- 脚本回放 ----------
+  // 模型写的脚本在页面内用 replay.js 的解释器运行约半秒，截取脚本画出的画面放进缩略图与大图。
+  // 一次只回放一条，正在看的大图优先；每条开始前在后端登记（回放保险丝），
+  // 同一条记录两次都没走完（页面被它卡住或崩溃）就不再自动回放，见后端 ReplayGuard
+
+  const REPLAY_BYTES_LIMIT = 48 * 1024 * 1024
+  const REPLAY_PENDING = new Set(['queued', 'running'])
+
+  function replaySession() {
+    const bytes = crypto.getRandomValues(new Uint8Array(12))
+    return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+  }
+
+  function replayGuard(key) {
+    const replay = state.replay
+    const call = replay.guardChain.then(async () => {
+      const answer = await api('POST', 'api/replay-guard', { body: { session: replay.session, key } })
+      replay.blocked = new Set(answer.blocked || [])
+      replay.suspect = new Set(answer.suspect || [])
+      return answer
+    })
+    replay.guardChain = call.catch(() => {})
+    return call
+  }
+
+  const GUARD_RETRY_MIN_MS = 5000
+  const GUARD_RETRY_MAX_MS = 120000
+
+  async function bootReplay() {
+    const replay = state.replay
+    if (!window.PelicanReplay || !window.PelicanPreview) {
+      replay.disabled = '回放脚本没有加载'
+      return
+    }
+    replay.session = replaySession()
+    await connectReplay()
+  }
+
+  // 登记失败时暂停回放、稍后重试；等待中的记录保持「等待」，不标记为失败
+  async function connectReplay() {
+    const replay = state.replay
+    try {
+      await replayGuard(null)
+      replay.ready = true
+      replay.offline = ''
+      replay.retryMs = 0
+    }
+    catch (error) {
+      guardOffline(error)
+      return
+    }
+    // 已经载入的记录按新状态重画（排队或标记跳过）
+    for (const card of state.cards.values())
+      renderRowHistory(card)
+    renderPreview()
+    // 断开前已经排队的记录
+    setTimeout(pumpReplay, 0)
+  }
+
+  function guardOffline(error) {
+    const replay = state.replay
+    const first = !replay.offline
+    replay.ready = false
+    replay.registered = false
+    replay.offline = error.message || String(error)
+    replay.retryMs = Math.min(GUARD_RETRY_MAX_MS, replay.retryMs ? replay.retryMs * 2 : GUARD_RETRY_MIN_MS)
+    setTimeout(connectReplay, replay.retryMs)
+    if (first && state.previewKey)
+      renderPreview()
+  }
+
+  // 记录载入或被重新显示时排队；force 用于大图里重新回放已释放的结果
+  function ensureReplay(key, record, force) {
+    const replay = state.replay
+    if (!record || !record.scripted || record.html == null)
+      return
+    if (record.replay && !(force && record.replay.status === 'evicted'))
+      return
+    if (replay.disabled) {
+      record.replay = { status: 'failed', reason: replay.disabled }
+      return
+    }
+    if (!replay.ready)
+      return
+    if (replay.blocked.has(key)) {
+      record.replay = { status: 'skipped' }
+      return
+    }
+    record.replay = { status: 'queued' }
+    replay.queue.push(key)
+    setTimeout(pumpReplay, 0)
+  }
+
+  function nextReplay() {
+    const replay = state.replay
+    const queue = replay.queue.filter((key) => {
+      const record = state.html.get(key)
+      return record && record.replay && record.replay.status === 'queued'
+    })
+    replay.queue = queue
+    if (!queue.length)
+      return null
+    let index = queue.indexOf(state.previewKey)
+    if (index < 0)
+      index = queue.findIndex(key => !replay.suspect.has(key))
+    if (index < 0)
+      index = 0
+    return queue.splice(index, 1)[0]
+  }
+
+  function refreshReplayViews(key) {
+    const accountId = key.slice(0, key.lastIndexOf(':'))
+    const card = state.cards.get(accountId)
+    if (card)
+      renderRowHistory(card)
+    if (state.previewKey === key)
+      renderPreview()
+  }
+
+  // 回放结果占内存（每条可达上百 KB），超出总量时释放最早的，缩略图退回静态画面
+  function trimReplays(keep) {
+    const replay = state.replay
+    for (const [key, record] of state.html) {
+      if (replay.bytes <= REPLAY_BYTES_LIMIT)
+        break
+      if (key === keep || key === state.previewKey || !record.replay || !record.replay.url)
+        continue
+      replay.bytes -= record.replay.url.length
+      record.replay = { status: 'evicted' }
+      refreshReplayViews(key)
+    }
+  }
+
+  async function pumpReplay() {
+    const replay = state.replay
+    if (replay.active || !replay.ready)
+      return
+    const key = nextReplay()
+    if (!key) {
+      if (replay.registered) {
+        replay.registered = false
+        replayGuard(null).catch(() => {})
+      }
+      return
+    }
+    const record = state.html.get(key)
+    replay.active = key
+    record.replay = { status: 'running' }
+    refreshReplayViews(key)
+    try {
+      try {
+        await replayGuard(key)
+      }
+      catch (error) {
+        // 没登记上就不运行：放回等待，登记恢复后重新排队
+        record.replay = null
+        guardOffline(error)
+        return
+      }
+      if (replay.blocked.has(key)) {
+        replay.registered = false
+        record.replay = { status: 'skipped' }
+      }
+      else {
+        replay.registered = true
+        const result = await window.PelicanReplay.replay(record.html, window.PelicanPreview.fromDoc)
+        record.replay = result
+        if (result.url && state.html.get(key) === record) {
+          replay.bytes += result.url.length
+          trimReplays(key)
+        }
+      }
+    }
+    catch (error) {
+      record.replay = { status: 'failed', reason: error.message }
+    }
+    finally {
+      replay.active = null
+      refreshReplayViews(key)
+      setTimeout(pumpReplay, 0)
+    }
+  }
+
+  function replayState(record) {
+    return record && record.scripted ? (record.replay ? record.replay.status : 'waiting') : ''
+  }
+
+  function isLoading(key) {
+    const current = state.html.get(key)
+    return !current || current.loading === true
   }
 
   function pumpHtml() {
@@ -318,10 +392,13 @@
       state.htmlActive++
       api('GET', 'api/run-html', { query: { accountId: job.accountId, finishedAt: String(job.finishedAt) } })
         .then((record) => {
-          state.html.set(job.key, htmlRecord(record.html))
+          // 「复制」等可能已经先放进了同一份记录（还可能已经回放），只替换占位
+          if (isLoading(job.key))
+            state.html.set(job.key, htmlRecord(record.html))
         })
         .catch((error) => {
-          state.html.set(job.key, { error: error.message })
+          if (isLoading(job.key))
+            state.html.set(job.key, { error: error.message })
         })
         .finally(() => {
           state.htmlActive--
@@ -513,7 +590,7 @@
     const previewCard = state.preview && state.cards.get(state.preview.accountId)
     if (previewCard && !ordered.includes(previewCard.root))
       closePreview()
-    // 只在顺序或成员变化时重排 DOM，避免缩略图动画被重置
+    // 只在顺序或成员变化时重排 DOM，避免缩略图重新加载
     const current = [...grid.children]
     const same = current.length === ordered.length && current.every((node, index) => node === ordered[index])
     if (!same) {
@@ -582,11 +659,25 @@
     return score == null ? '' : '★'.repeat(score) + '☆'.repeat(3 - score)
   }
 
-  function thumbTag(kind) {
+  function thumbTag(kind, record) {
     if (kind === 'latest')
       return el('span', 'thumb-tag latest', '最新')
-    const tag = el('span', 'thumb-tag script', 'JS')
-    tag.title = '动画由脚本驱动：脚本画出的部分（例如随踏板运动的腿）在静态预览里看不到，点 ▶ 在新标签页播放完整动画'
+    const status = replayState(record)
+    const reason = record.replay && record.replay.reason
+    const look = REPLAY_PENDING.has(status) || status === 'waiting' || status === 'evicted'
+      ? 'pending'
+      : status === 'drawn' || status === 'none' ? 'ok' : 'warn'
+    const tag = el('span', `thumb-tag script ${look}`, 'JS')
+    tag.title = {
+      waiting: '页面里有脚本：等待在页面内运行脚本，补上脚本画出的部分',
+      queued: '页面里有脚本：等待在页面内运行脚本，补上脚本画出的部分',
+      running: '页面里有脚本：正在页面内运行脚本，完成后缩略图会补上脚本画出的部分',
+      drawn: '页面里有脚本：缩略图是在页面内运行脚本后截取的画面，包含脚本画出的部分；点 ▶ 在新标签页看动画',
+      partial: `页面里有脚本，但没有完全运行完${reason ? `（${reason}）` : ''}：缩略图是当时截取的画面，可能不完整；点 ▶ 在新标签页看完整动画`,
+      skipped: '这条结果之前两次运行脚本都没有走完（页面可能被它卡住），已停止自动运行：缩略图只有静态部分，点 ▶ 在新标签页播放',
+      evicted: '截取的画面已释放以节省内存，打开大图会重新运行脚本',
+      none: '页面里的脚本标签没有可运行的内容：缩略图就是完整画面',
+    }[status] || `页面内运行脚本没有成功${reason ? `（${reason}）` : ''}：缩略图只有静态部分，点 ▶ 在新标签页播放`
     return tag
   }
 
@@ -622,7 +713,7 @@
       return 'loading'
     if (cached.error)
       return 'error'
-    return cached.url || 'nosvg'
+    return displayUrl(cached) || (REPLAY_PENDING.has(replayState(cached)) ? 'replaying' : 'nosvg')
   }
 
   function createHistoryItem(account, run) {
@@ -700,11 +791,14 @@
       if (!run)
         continue
       item.classList.toggle('selected', finishedAt === selected)
+      const key = `${account.accountId}:${run.finishedAt}`
+      const cached = state.html.get(key)
+      ensureReplay(key, cached, false)
       const status = thumbState(account.accountId, run)
-      const cached = state.html.get(`${account.accountId}:${run.finishedAt}`)
       const latest = finishedAt === latestAt
-      // 状态标记只存短字符串，图片地址本身很长，不放进 DOM 属性
-      const tag = `${status.startsWith('data:') ? 'img' : status}|${cached && cached.scripted ? 'js' : ''}|${latest ? 'new' : ''}`
+      // 状态标记只存短字符串，图片地址本身很长，不放进 DOM 属性；地址变了（静态换成回放结果）也要重画
+      const shown = status.startsWith('data:') ? (cached.replay && cached.replay.url === status ? 'replay' : 'img') : status
+      const tag = `${shown}|${replayState(cached)}|${latest ? 'new' : ''}`
       if (item.dataset.state === tag)
         continue
       item.dataset.state = tag
@@ -716,7 +810,7 @@
         img.src = status
         box.replaceChildren(img)
         if (cached.scripted)
-          box.append(thumbTag('script'))
+          box.append(thumbTag('script', cached))
       }
       else {
         // 缓存被淘汰后重新排队，滚到可视区域时再读
@@ -724,7 +818,7 @@
           watchItem(item, account.accountId, run)
         const text = status === 'failed'
           ? `✗ ${run.error || '失败'}`
-          : { gone: '结果已清理', missing: '…', loading: '…', error: '读取失败', nosvg: '没有 SVG' }[status] || ''
+          : { gone: '结果已清理', missing: '…', loading: '…', error: '读取失败', nosvg: (cached && cached.reason) || '没有 SVG', replaying: '运行脚本中…' }[status] || ''
         box.replaceChildren(el('span', 'placeholder', text))
       }
       if (latest)
@@ -920,6 +1014,7 @@
   function closePreview() {
     const previous = state.preview && state.cards.get(state.preview.accountId)
     state.preview = null
+    state.previewKey = null
     hidePlayLink()
     const panel = $('preview')
     panel.hidden = true
@@ -958,6 +1053,7 @@
       return
     const account = card.account
     const { run, history } = previewRun(account)
+    state.previewKey = null
 
     for (const button of document.querySelectorAll('#preview [data-tab]'))
       button.classList.toggle('active', button.dataset.tab === preview.tab)
@@ -1009,7 +1105,10 @@
       return
     }
     requestRun(account.accountId, run.finishedAt)
-    const cached = state.html.get(`${account.accountId}:${run.finishedAt}`)
+    const key = `${account.accountId}:${run.finishedAt}`
+    state.previewKey = key
+    const cached = state.html.get(key)
+    ensureReplay(key, cached, true)
     if (!cached || cached.loading) {
       image.removeAttribute('src')
       source.textContent = '加载中…'
@@ -1024,19 +1123,38 @@
     }
     if (source.textContent !== cached.html)
       source.textContent = cached.html
-    if (cached.url) {
-      if (image.getAttribute('src') !== cached.url)
-        image.src = cached.url
+    const url = displayUrl(cached)
+    const status = replayState(cached)
+    if (url) {
+      if (image.getAttribute('src') !== url)
+        image.src = url
     }
     else {
       image.removeAttribute('src')
       image.hidden = true
-      note.textContent = '输出中没有可展示的 SVG，请查看源码'
+      note.textContent = REPLAY_PENDING.has(status) ? '正在页面内运行脚本…' : cached.reason ? `${cached.reason}，请查看源码或在新标签页播放` : '输出中没有可展示的 SVG，请查看源码'
     }
-    if (cached.url && cached.scripted)
-      note.textContent = '该动画由脚本驱动：这里的静态画面不执行脚本，看不到脚本画出的部分（例如随踏板运动的腿）。点「新标签页播放」看完整动画'
+    if (cached.scripted && (url || !REPLAY_PENDING.has(status)))
+      note.textContent = replayNote(cached)
   }
 
+  function replayNote(record) {
+    const status = replayState(record)
+    const reason = record.replay && record.replay.reason
+    if (status === 'waiting' && state.replay.offline)
+      return `页面里有脚本，但暂时无法登记脚本运行（${state.replay.offline}），稍后自动重试：这里先显示静态部分`
+    if (REPLAY_PENDING.has(status) || status === 'waiting' || status === 'evicted')
+      return '页面里有脚本：正在页面内运行脚本，稍候这里会补上脚本画出的部分（例如腿）'
+    if (status === 'drawn')
+      return '页面里有脚本：这里是在页面内运行脚本后截取的静态画面，包含脚本画出的部分。点「新标签页播放」看动画'
+    if (status === 'partial')
+      return `页面里有脚本，但没有完全运行完${reason ? `（${reason}）` : ''}：这里是当时截取的画面，可能不完整。点「新标签页播放」看完整动画`
+    if (status === 'none')
+      return '页面里的脚本标签没有可运行的内容：这里就是完整画面'
+    if (status === 'skipped')
+      return '这条结果之前两次运行脚本都没有走完（页面可能被它卡住），已停止自动运行：这里只有静态部分。点「新标签页播放」看完整动画'
+    return `页面里有脚本，但页面内运行没有成功${reason ? `（${reason}）` : ''}：这里只有静态部分。点「新标签页播放」看完整动画`
+  }
 
   // ---------- 设置 ----------
 
@@ -1233,6 +1351,7 @@
       })
     }
     refresh()
+    bootReplay()
   }
 
   start()

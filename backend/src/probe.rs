@@ -137,7 +137,9 @@ pub async fn run(host: &HostClient, tracker: &Tracker, settings: &Settings, acco
                     entry.finish_reason.clone_from(&generation.finish_reason);
                     entry.html_bytes = Some(html_bytes);
                     entry.error = match (&stored, &recorded) {
-                        (Err(fault), _) => Some(format!("HTML 保存失败：{}", describe_fault(fault))),
+                        (Err(fault), _) => {
+                            Some(format!("HTML 保存失败：{}", describe_fault(fault)))
+                        }
                         (_, Err(fault)) => Some(format!("历史保存失败：{}", describe_fault(fault))),
                         _ => None,
                     };
