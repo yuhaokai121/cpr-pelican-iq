@@ -223,8 +223,36 @@ textarea {
 
 .grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 16px;
+}
+
+/* 每个账号一行：左侧卡片，右侧历史结果横向排列 */
+.row {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: 12px;
+  align-items: stretch;
+}
+
+.row-history {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.row-history .history {
+  flex: 1;
+  align-items: flex-start;
+}
+
+@media (max-width: 760px) {
+  .row {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .empty {
@@ -303,6 +331,7 @@ textarea {
 }
 
 .thumb {
+  position: relative;
   aspect-ratio: 4 / 3;
   border-radius: 10px;
   background: var(--thumb);
@@ -521,19 +550,16 @@ textarea {
 
 .history-item {
   flex: 0 0 auto;
-  width: 112px;
-  display: grid;
-  grid-template-columns: 1fr auto;
-  gap: 2px 4px;
+  width: 240px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   padding: 6px;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--card);
   color: var(--text);
-  font: inherit;
   font-size: 12px;
-  cursor: pointer;
-  text-align: left;
 }
 
 .history-item:hover {
@@ -545,9 +571,18 @@ textarea {
   box-shadow: 0 0 0 2px var(--blue-soft);
 }
 
+.history-open {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: zoom-in;
+}
+
 .history-thumb {
-  grid-column: 1 / -1;
-  height: 70px;
+  position: relative;
+  aspect-ratio: 4 / 3;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -566,6 +601,48 @@ textarea {
 .history-thumb .placeholder {
   color: var(--muted);
   font-size: 12px;
+}
+
+.history-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.history-foot .history-stars,
+.history-foot .history-failed {
+  flex: 1;
+}
+
+.script-tag {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 3px 5px;
+  border-radius: 4px;
+  background: rgba(17, 24, 39, 0.65);
+  color: #fff;
+  cursor: help;
+}
+
+.copy-button.small {
+  font: inherit;
+  font-size: 12px;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--blue);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.copy-button.small:hover {
+  border-color: var(--blue);
+  background: var(--blue-soft);
 }
 
 .history-time {

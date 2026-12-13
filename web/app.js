@@ -129,56 +129,156 @@
   }
 
   // ---------- 生成结果 → 可安全展示的 SVG 图片 ----------
-  // 页面禁止 iframe；把模型输出中的 <svg> 连同页面 <style> 做成 data URL 图片：
+  // 页面禁止 iframe，也不能执行模型写的脚本（它会拿到宿主桥）；把模型输出做成 data URL 图片：
   // 图片模式下 SMIL 与 CSS 动画照常播放，脚本不会执行
 
-  // 用浏览器宽容的 HTML 解析器读模型输出（容忍 HTML 实体、未加引号的属性、脚本里的 && 和 < 等），
-  // 取出最大的那张顶层 <svg>，去掉脚本与事件属性，再用 XMLSerializer 生成合法的独立 SVG
+  const XHTML_NS = 'http://www.w3.org/1999/xhtml'
+
+  function stripUnsafe(root) {
+    for (const node of root.querySelectorAll('script, iframe, object, embed, frame, frameset, meta, link, base, form, audio, video, foreignObject'))
+      node.remove()
+    for (const node of [root, ...root.querySelectorAll('*')]) {
+      for (const attr of [...node.attributes]) {
+        const name = attr.name.toLowerCase()
+        const value = attr.value.trim().toLowerCase()
+        if (name.startsWith('on') || ((name === 'href' || name.endsWith(':href') || name === 'src') && !value.startsWith('#') && !value.startsWith('data:image/')))
+          node.removeAttributeNode(attr)
+      }
+    }
+  }
+
+  // foreignObject 里不能再嵌 <html>/<body>：html 换成 div[data-html]，body 换成 div[data-body]，
+  // 选择器里的 html、body、:root 对应改写；不能让页面样式落到外层 <svg> 上，否则会改变图片尺寸
+  function rewriteSelector(selector) {
+    return selector
+      .replace(/:root\b/gi, '[data-html]')
+      .replace(/(^|[\s,>+~(&])html(?=$|[\s,.:#[>+~)])/gi, '$1[data-html]')
+      .replace(/(^|[\s,>+~(&])body(?=$|[\s,.:#[>+~)])/gi, '$1[data-body]')
+  }
+
+  // 用浏览器的 CSS 解析器只改写选择器，属性值、字符串、@keyframes 名称都不会被误改；
+  // 不支持可构造样式表的浏览器退回整段正则改写
+  function rewriteCss(css) {
+    if (typeof CSSStyleSheet === 'function') {
+      try {
+        const sheet = new CSSStyleSheet()
+        sheet.replaceSync(css)
+        const walk = (rules) => {
+          for (const rule of rules) {
+            if (rule instanceof CSSStyleRule)
+              rule.selectorText = rewriteSelector(rule.selectorText)
+            if (rule.cssRules && !(rule instanceof CSSKeyframesRule))
+              walk(rule.cssRules)
+          }
+        }
+        walk(sheet.cssRules)
+        return [...sheet.cssRules].map(rule => rule.cssText).join('\n')
+      }
+      catch {}
+    }
+    return css
+      .replace(/:root\b/gi, '[data-html]')
+      .replace(/(^|[\s,>+~({}/])html(?=[\s,.:#[>+~{)])/gi, '$1[data-html]')
+      .replace(/(^|[\s,>+~({}/])body(?=[\s,.:#[>+~{)])/gi, '$1[data-body]')
+  }
+
+  // 图片的画布尺寸：优先 viewBox，其次数字 width/height，默认 800×600
+  function canvasSize(svg) {
+    const box = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number)
+    if (box.length === 4 && box[2] > 0 && box[3] > 0)
+      return { width: box[2], height: box[3] }
+    const width = Number.parseFloat(svg.getAttribute('width'))
+    const height = Number.parseFloat(svg.getAttribute('height'))
+    if (width > 0 && height > 0 && !/%/.test(svg.getAttribute('width') + svg.getAttribute('height'))) {
+      svg.setAttribute('viewBox', `0 0 ${width} ${height}`)
+      return { width, height }
+    }
+    return { width: 800, height: 600 }
+  }
+
+  // 用浏览器宽容的 HTML 解析器读模型输出，取出最大的那张顶层 <svg>，去掉脚本与事件属性；
+  // 把 svg 连同它在页面里的祖先链（html/body/外层 div，只保留属性，不带兄弟内容）
+  // 放进 foreignObject，页面里依赖外层的 CSS（body 上的变量、.stage .leg 这类选择器）照常生效。
+  // 图片模式下 SMIL 与 CSS 动画照常播放，脚本不会执行
   function svgDataUrl(html) {
-    let doc
     try {
-      doc = new DOMParser().parseFromString(html, 'text/html')
+      return buildSvgDataUrl(new DOMParser().parseFromString(html, 'text/html'))
     }
     catch {
       return null
     }
-    const candidates = [...doc.querySelectorAll('svg')].filter(node => !node.parentElement || !node.parentElement.closest('svg'))
+  }
+
+  function buildSvgDataUrl(doc) {
+    const all = [...doc.querySelectorAll('svg')]
+    const candidates = all.filter(node => !node.parentElement || !node.parentElement.closest('svg'))
     if (!candidates.length)
       return null
     const svg = candidates.reduce((best, node) =>
       node.getElementsByTagName('*').length > best.getElementsByTagName('*').length ? node : best)
 
-    for (const node of svg.querySelectorAll('script, foreignObject, iframe, object, embed'))
-      node.remove()
-    for (const node of [svg, ...svg.querySelectorAll('*')]) {
-      for (const attr of [...node.attributes]) {
-        const name = attr.name.toLowerCase()
-        const value = attr.value.trim().toLowerCase()
-        if (name.startsWith('on') || ((name === 'href' || name.endsWith(':href')) && value.startsWith('javascript:')))
-          node.removeAttributeNode(attr)
-      }
+    // 其他 svg 里的 <defs>/<symbol> 可能被 <use> 或渐变引用，一并带上
+    const shared = []
+    for (const other of candidates) {
+      if (other !== svg)
+        shared.push(...other.querySelectorAll('defs, symbol'))
     }
+    if (shared.length) {
+      const defs = doc.createElementNS(SVG_NS, 'defs')
+      for (const node of shared)
+        defs.append(node.cloneNode(true))
+      svg.insertBefore(defs, svg.firstChild)
+    }
+    stripUnsafe(svg)
 
-    // 页面里 <svg> 外面的 <style> 也带进来，CSS 动画才能生效
+    const { width, height } = canvasSize(svg)
     const css = [...doc.querySelectorAll('style')]
       .filter(node => !svg.contains(node))
       .map(node => node.textContent)
       .join('\n')
-    if (css.trim()) {
-      const style = doc.createElementNS(SVG_NS, 'style')
-      style.textContent = css
-      svg.insertBefore(style, svg.firstChild)
-    }
 
-    // 没有尺寸信息时补一个 viewBox，避免 <img> 里渲染成 0×0 或被裁切
-    if (!svg.hasAttribute('viewBox')) {
-      const width = Number.parseFloat(svg.getAttribute('width'))
-      const height = Number.parseFloat(svg.getAttribute('height'))
-      if (width > 0 && height > 0)
-        svg.setAttribute('viewBox', `0 0 ${width} ${height}`)
+    // 祖先链：每层只保留 id/class/style 等属性，强制铺满画布、去掉排版偏移
+    // 包括 svg 本身：页面常给 svg 写 transform/max-width 来排版，带进图片会放大、偏移或裁切画面
+    const FILL = 'display:block!important;position:static!important;width:100%!important;height:100%!important;min-width:0!important;min-height:0!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;border:0!important;transform:none!important;overflow:hidden!important;'
+    let inner = svg
+    inner.setAttribute('style', `${inner.getAttribute('style') || ''};${FILL}`)
+    if (inner.getAttribute('preserveAspectRatio'))
+      inner.setAttribute('preserveAspectRatio', inner.getAttribute('preserveAspectRatio').replace(/slice/, 'meet'))
+    for (let parent = svg.parentElement; parent && parent !== doc.documentElement; parent = parent.parentElement) {
+      const shell = doc.createElementNS(XHTML_NS, parent.localName === 'body' ? 'div' : parent.localName)
+      for (const attr of parent.attributes) {
+        if (!attr.name.toLowerCase().startsWith('on'))
+          shell.setAttribute(attr.name, attr.value)
+      }
+      if (parent.localName === 'body')
+        shell.setAttribute('data-body', '')
+      shell.setAttribute('style', `${shell.getAttribute('style') || ''};${FILL}`)
+      shell.append(inner)
+      inner = shell
     }
+    const rewritten = rewriteCss(css)
 
-    const xml = new XMLSerializer().serializeToString(svg)
+    const outer = doc.createElementNS(SVG_NS, 'svg')
+    outer.setAttribute('viewBox', `0 0 ${width} ${height}`)
+    outer.setAttribute('width', String(width))
+    outer.setAttribute('height', String(height))
+    const object = doc.createElementNS(SVG_NS, 'foreignObject')
+    object.setAttribute('width', '100%')
+    object.setAttribute('height', '100%')
+    const wrap = doc.createElementNS(XHTML_NS, 'div')
+    for (const attr of doc.documentElement.attributes) {
+      if (!attr.name.toLowerCase().startsWith('on'))
+        wrap.setAttribute(attr.name, attr.value)
+    }
+    wrap.setAttribute('data-html', '')
+    wrap.setAttribute('style', `${wrap.getAttribute('style') || ''};${FILL}`)
+    const style = doc.createElementNS(XHTML_NS, 'style')
+    style.textContent = rewritten
+    wrap.append(style, inner)
+    object.append(wrap)
+    outer.append(object)
+
+    const xml = new XMLSerializer().serializeToString(outer)
     return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(xml)}`
   }
 
@@ -189,7 +289,7 @@
   // ---------- HTML 按需加载 ----------
   // 缓存键为「账号 ID:完成时间」；卡片的最近一次结果与历史中的同一次检测共用缓存
 
-  const HTML_CACHE_LIMIT = 300
+  const HTML_CACHE_LIMIT = 400
 
   function htmlKey(account) {
     return `${account.accountId}:${account.lastSuccessAt || 0}`
@@ -225,7 +325,7 @@
         : api('GET', 'api/run-html', { query: { accountId: job.accountId, finishedAt: String(job.finishedAt) } })
       request
         .then((record) => {
-          state.html.set(job.key, { html: record.html, url: svgDataUrl(record.html) })
+          state.html.set(job.key, { html: record.html, url: svgDataUrl(record.html), scripted: scriptDriven(record.html) })
         })
         .catch((error) => {
           state.html.set(job.key, { error: error.message })
@@ -233,8 +333,10 @@
         .finally(() => {
           state.htmlActive--
           const card = state.cards.get(job.accountId)
-          if (card)
+          if (card) {
             renderThumb(card, true)
+            renderRowHistory(card)
+          }
           if (state.preview && state.preview.accountId === job.accountId)
             renderPreview()
           pumpHtml()
@@ -249,8 +351,10 @@
           if (!card)
             continue
           card.visible = entry.isIntersecting
-          if (card.visible)
+          if (card.visible) {
             requestHtml(card.account)
+            loadHistory(card.account)
+          }
         }
       }, { rootMargin: '400px' })
     : null
@@ -258,8 +362,9 @@
   // ---------- 卡片 ----------
 
   function createCard(account) {
-    const root = el('article', 'card')
+    const root = el('article', 'row')
     root.dataset.accountId = account.accountId
+    const box = el('div', 'card')
 
     const head = el('div', 'card-head')
     const badge = el('span', 'badge')
@@ -305,8 +410,20 @@
     const lastSuccess = el('div')
     foot.append(tier, lastSuccess)
 
-    root.append(head, thumb, actions, status, verdict, foot)
-    const card = { root, badge, name, runsText, thumb, view, retry, status, statusLabel, statusTime, verdict, who, stars, lastSuccess, account, thumbKey: null }
+    box.append(head, thumb, actions, status, verdict, foot)
+
+    // 历史结果直接铺在卡片右侧，从新到旧横向排列
+    const historyBox = el('div', 'row-history')
+    const historyHead = el('div', 'history-head')
+    const historyCount = el('span', 'muted')
+    historyHead.append(el('span', null, '历史结果'), historyCount)
+    const strip = el('div', 'history')
+    strip.setAttribute('role', 'list')
+    strip.setAttribute('aria-label', '历史结果')
+    historyBox.append(historyHead, strip)
+
+    root.append(box, historyBox)
+    const card = { root, badge, name, runsText, thumb, view, retry, status, statusLabel, statusTime, verdict, who, stars, lastSuccess, strip, historyCount, account, thumbKey: null, visible: false }
     if (visibility)
       visibility.observe(root)
     return card
@@ -351,6 +468,8 @@
       card.thumb.replaceChildren(el('span', 'placeholder', 'SVG 无法单独渲染，可在预览中查看源码'))
     })
     card.thumb.append(img)
+    if (cached.scripted)
+      card.thumb.append(scriptTag())
   }
 
   const STATUS_TEXT = {
@@ -409,6 +528,9 @@
     }
     card.lastSuccess.textContent = `最近成功 ${formatClock(account.lastSuccessAt)}`
     renderThumb(card, false)
+    if (card.visible)
+      loadHistory(account)
+    renderRowHistory(card)
   }
 
   function renderStatusTime(card) {
@@ -451,6 +573,10 @@
       if (!seen.has(id)) {
         if (visibility)
           visibility.unobserve(card.root)
+        if (stripVisibility) {
+          for (const item of card.strip.children)
+            stripVisibility.unobserve(item)
+        }
         state.cards.delete(id)
       }
     }
@@ -484,22 +610,6 @@
     $('round').textContent = state.lastRoundAt ? `上次轮询 ${formatClock(state.lastRoundAt)}` : '等待首次轮询'
   }
 
-  // ---------- 预览 ----------
-
-  function openPreview(accountId) {
-    const card = state.cards.get(accountId)
-    if (!card)
-      return
-    state.preview = { accountId, tab: state.preview ? state.preview.tab : 'image', finishedAt: null }
-    const history = state.history.get(accountId)
-    if (history && history.error)
-      state.history.delete(accountId)
-    requestHtml(card.account)
-    renderPreview()
-    $('preview').hidden = false
-    $('preview').scrollIntoView({ behavior: 'smooth', block: 'start' })
-  }
-
   // ---------- 历史 ----------
 
   function historySignature(account) {
@@ -521,6 +631,9 @@
         state.history.set(account.accountId, { signature, error: error.message, runs: current && current.runs })
       })
       .finally(() => {
+        const card = state.cards.get(account.accountId)
+        if (card)
+          renderRowHistory(card)
         if (state.preview && state.preview.accountId === account.accountId)
           renderPreview()
       })
@@ -536,18 +649,33 @@
     return score == null ? '' : '★'.repeat(score) + '☆'.repeat(3 - score)
   }
 
-  // 历史缩略图进入可视区域才加载
+  function scriptTag() {
+    const tag = el('span', 'script-tag', 'JS')
+    tag.title = '动画由脚本驱动：脚本画出的部分（例如随踏板运动的腿）在静态预览里看不到，复制 HTML 到浏览器打开可看完整动画'
+    return tag
+  }
+
+  // 历史缩略图进入可视区域（含横向滚动区域）才加载
   const stripVisibility = 'IntersectionObserver' in window
     ? new IntersectionObserver((entries) => {
         for (const entry of entries) {
-          if (!entry.isIntersecting || !state.preview)
+          if (!entry.isIntersecting)
             continue
-          const finishedAt = Number(entry.target.dataset.finishedAt)
-          requestRun(state.preview.accountId, finishedAt, false)
-          stripVisibility.unobserve(entry.target)
+          const item = entry.target
+          stripVisibility.unobserve(item)
+          const accountId = item.dataset.accountId
+          const finishedAt = Number(item.dataset.finishedAt)
+          requestRun(accountId, finishedAt, false)
         }
       }, { root: null, rootMargin: '200px' })
     : null
+
+  function watchItem(item, accountId, run) {
+    if (stripVisibility)
+      stripVisibility.observe(item)
+    else
+      requestRun(accountId, run.finishedAt, false)
+  }
 
   function thumbState(accountId, run) {
     if (!run.success)
@@ -555,20 +683,57 @@
     if (!run.hasHtml)
       return 'gone'
     const cached = state.html.get(`${accountId}:${run.finishedAt}`)
-    if (!cached || cached.loading)
+    if (!cached)
+      return 'missing'
+    if (cached.loading)
       return 'loading'
     if (cached.error)
       return 'error'
     return cached.url || 'nosvg'
   }
 
-  function renderHistory(account, runs, selectedAt) {
-    const strip = $('preview-history')
-    const count = $('preview-count')
-    count.textContent = runs ? `共 ${runs.length} 次` : ''
+  function createHistoryItem(account, run) {
+    const item = el('div', 'history-item')
+    item.setAttribute('role', 'listitem')
+    item.dataset.accountId = account.accountId
+    item.dataset.finishedAt = String(run.finishedAt)
+
+    const open = el('button', 'history-open')
+    open.type = 'button'
+    open.title = run.success ? `${formatFull(run.finishedAt)}\n点击放大查看` : `${formatFull(run.finishedAt)}\n${run.error || '失败'}`
+    open.addEventListener('click', () => openPreview(account.accountId, run.finishedAt))
+    const box = el('span', 'history-thumb')
+    open.append(box)
+
+    const foot = el('div', 'history-foot')
+    const time = el('span', 'history-time', formatClock(run.finishedAt))
+    const mark = run.success
+      ? el('span', 'history-stars', starText(run.score))
+      : el('span', 'history-failed', '失败')
+    foot.append(time, mark)
+    if (run.success && run.hasHtml) {
+      const copy = el('button', 'copy-button small', '复制')
+      copy.type = 'button'
+      copy.title = '复制这次生成的 HTML，粘贴到 .html 文件里用浏览器打开'
+      copy.addEventListener('click', () => copyRun(account.accountId, run.finishedAt, copy))
+      foot.append(copy)
+    }
+    item.append(open, foot)
+    return { item, box }
+  }
+
+  // 每个账号一行：卡片右侧直接列出历史结果，不用再点进预览
+  function renderRowHistory(card) {
+    const account = card.account
+    const history = state.history.get(account.accountId)
+    const runs = history && history.runs
+    const strip = card.strip
+    card.historyCount.textContent = runs ? `共 ${runs.length} 次` : ''
     if (!runs) {
       strip.dataset.signature = ''
-      strip.replaceChildren(el('span', 'muted', '加载历史…'))
+      const text = history && history.error ? `历史读取失败：${history.error}` : '加载历史…'
+      if (strip.textContent !== text)
+        strip.replaceChildren(el('span', 'muted', text))
       return
     }
     if (!runs.length) {
@@ -576,63 +741,168 @@
       strip.replaceChildren(el('span', 'muted', '还没有检测记录'))
       return
     }
-    const signature = `${account.accountId}|${runs.map(run => `${run.finishedAt}${run.hasHtml ? 'h' : ''}`).join(',')}`
+    const signature = runs.map(run => `${run.finishedAt}${run.success ? 's' : 'f'}${run.hasHtml ? 'h' : ''}${run.score ?? ''}`).join(',')
     if (strip.dataset.signature !== signature) {
       strip.dataset.signature = signature
-      if (stripVisibility)
-        stripVisibility.disconnect()
-      const items = runs.map((run) => {
-        const item = el('button', 'history-item')
-        item.type = 'button'
-        item.dataset.finishedAt = String(run.finishedAt)
-        item.title = run.success ? formatFull(run.finishedAt) : `${formatFull(run.finishedAt)}\n${run.error || '失败'}`
-        const box = el('span', 'history-thumb')
-        const time = el('span', 'history-time', formatClock(run.finishedAt))
-        const mark = run.success
-          ? el('span', 'history-stars', starText(run.score))
-          : el('span', 'history-failed', '失败')
-        item.append(box, time, mark)
-        item.addEventListener('click', () => {
-          if (!state.preview)
-            return
-          state.preview.finishedAt = run.finishedAt
-          renderPreview()
-        })
-        if (run.success && run.hasHtml) {
-          if (stripVisibility)
-            stripVisibility.observe(item)
-          else
-            requestRun(account.accountId, run.finishedAt, false)
-        }
+      if (stripVisibility) {
+        for (const old of strip.children)
+          stripVisibility.unobserve(old)
+      }
+      strip.replaceChildren(...runs.map((run) => {
+        const { item } = createHistoryItem(account, run)
+        if (run.success && run.hasHtml)
+          watchItem(item, account.accountId, run)
         return item
-      })
-      strip.replaceChildren(...items)
+      }))
     }
+    const selected = state.preview && state.preview.accountId === account.accountId ? state.preview.finishedAt : null
     for (const item of strip.children) {
-      const run = runs.find(candidate => String(candidate.finishedAt) === item.dataset.finishedAt)
+      const finishedAt = Number(item.dataset.finishedAt)
+      const run = runs.find(candidate => candidate.finishedAt === finishedAt)
       if (!run)
         continue
-      item.classList.toggle('selected', run.finishedAt === selectedAt)
+      item.classList.toggle('selected', finishedAt === selected)
       const status = thumbState(account.accountId, run)
-      if (item.dataset.state === status)
+      const cached = state.html.get(`${account.accountId}:${run.finishedAt}`)
+      const tag = `${status}|${cached && cached.scripted ? 'js' : ''}`
+      if (item.dataset.state === tag)
         continue
-      item.dataset.state = status
-      const box = item.firstChild
+      item.dataset.state = tag
+      const box = item.querySelector('.history-thumb')
       if (status.startsWith('data:')) {
         const img = el('img')
         img.alt = ''
         img.decoding = 'async'
         img.src = status
         box.replaceChildren(img)
+        if (cached.scripted)
+          box.append(scriptTag())
       }
       else {
-        const text = { failed: '✗', gone: '已清理', loading: '…', error: '读取失败', nosvg: '无 SVG' }[status] || ''
+        // 缓存被淘汰后重新排队，滚到可视区域时再读
+        if (status === 'missing')
+          watchItem(item, account.accountId, run)
+        const text = { failed: '✗', gone: '已清理', missing: '…', loading: '…', error: '读取失败', nosvg: '无 SVG' }[status] || ''
         box.replaceChildren(el('span', 'placeholder', text))
       }
     }
   }
 
+  // ---------- 复制 HTML ----------
+  // 插件页面运行在沙箱 iframe 里，Clipboard API 可能被拒绝，退回 execCommand，再不行就选中源码让管理员手动复制
+
+  async function copyText(text) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text)
+        return true
+      }
+    }
+    catch {}
+    const area = el('textarea')
+    area.value = text
+    area.setAttribute('readonly', '')
+    area.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0'
+    document.body.append(area)
+    area.select()
+    let ok = false
+    try {
+      ok = document.execCommand('copy')
+    }
+    catch {}
+    area.remove()
+    return ok
+  }
+
+  async function runHtml(accountId, finishedAt) {
+    const key = `${accountId}:${finishedAt}`
+    const cached = state.html.get(key)
+    if (cached && cached.html != null)
+      return cached.html
+    const record = await api('GET', 'api/run-html', { query: { accountId, finishedAt: String(finishedAt) } })
+    // 放进缓存：手动复制的退路要在「源码」里显示这份 HTML
+    const current = state.html.get(key)
+    if (!current || current.html == null)
+      state.html.set(key, { html: record.html, url: svgDataUrl(record.html), scripted: scriptDriven(record.html) })
+    return record.html
+  }
+
+  function flash(button, text) {
+    const original = button.dataset.label || button.textContent
+    button.dataset.label = original
+    button.textContent = text
+    clearTimeout(Number(button.dataset.timer))
+    button.dataset.timer = String(setTimeout(() => {
+      button.textContent = original
+    }, 1600))
+  }
+
+  async function copyRun(accountId, finishedAt, button) {
+    let html
+    try {
+      html = await runHtml(accountId, finishedAt)
+    }
+    catch (error) {
+      flash(button, '读取失败')
+      showMessage(`读取 HTML 失败：${error.message}`)
+      return
+    }
+    if (await copyText(html)) {
+      flash(button, '已复制')
+      return
+    }
+    // 浏览器不允许沙箱页面写剪贴板：打开源码并全选，管理员按 Ctrl+C 即可
+    flash(button, '请手动复制')
+    openPreview(accountId, finishedAt, 'source')
+    requestAnimationFrame(() => selectSource())
+  }
+
+  function selectSource() {
+    const source = $('preview-source')
+    if (source.hidden || !source.textContent)
+      return
+    const range = document.createRange()
+    range.selectNodeContents(source)
+    const selection = window.getSelection()
+    selection.removeAllRanges()
+    selection.addRange(range)
+    $('preview-note').textContent = '浏览器不允许插件页面直接写剪贴板，源码已全选，请按 Ctrl+C（Mac 为 ⌘+C）复制'
+  }
+
   // ---------- 预览 ----------
+
+  function openPreview(accountId, finishedAt, tab) {
+    const card = state.cards.get(accountId)
+    if (!card)
+      return
+    const history = state.history.get(accountId)
+    if (history && history.error)
+      state.history.delete(accountId)
+    state.preview = {
+      accountId,
+      tab: tab || (state.preview ? state.preview.tab : 'image'),
+      finishedAt: finishedAt || null,
+    }
+    requestHtml(card.account)
+    loadHistory(card.account)
+    renderPreview()
+    for (const other of state.cards.values())
+      renderRowHistory(other)
+    $('preview').hidden = false
+    $('preview').scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+
+  function previewRun(account) {
+    const preview = state.preview
+    const history = state.history.get(account.accountId)
+    const runs = history && history.runs
+    let run = runs && runs.length
+      ? runs.find(candidate => candidate.finishedAt === preview.finishedAt) || runs[0]
+      : null
+    if (!run && account.lastSuccessAt)
+      run = { finishedAt: account.lastSuccessAt, success: true, hasHtml: true, score: account.score, model: account.model, outputTokens: account.outputTokens, reasoningTokens: account.reasoningTokens, durationMs: account.durationMs }
+    return { run, history }
+  }
 
   function renderPreview() {
     const preview = state.preview
@@ -642,15 +912,7 @@
     if (!card)
       return
     const account = card.account
-    loadHistory(account)
-    const history = state.history.get(account.accountId)
-    const runs = history && history.runs
-    let run = runs && runs.length
-      ? runs.find(candidate => candidate.finishedAt === preview.finishedAt) || runs[0]
-      : null
-    if (!run && account.lastSuccessAt)
-      run = { finishedAt: account.lastSuccessAt, success: true, hasHtml: true, score: account.score, model: account.model, outputTokens: account.outputTokens, reasoningTokens: account.reasoningTokens, durationMs: account.durationMs }
-    renderHistory(account, runs, run && run.finishedAt)
+    const { run, history } = previewRun(account)
 
     const model = (run && run.model) || account.model
     $('preview-title').textContent = `${account.name || account.accountId}${model ? ` · ${model}` : ''}`
@@ -661,10 +923,12 @@
     const source = $('preview-source')
     const note = $('preview-note')
     const meta = $('preview-meta')
+    const copy = $('preview-copy')
     image.hidden = preview.tab !== 'image'
     source.hidden = preview.tab !== 'source'
     note.textContent = ''
     meta.textContent = ''
+    copy.disabled = !(run && run.success && run.hasHtml)
 
     if (!run) {
       image.removeAttribute('src')
@@ -712,7 +976,8 @@
       note.textContent = `读取失败：${cached.error}`
       return
     }
-    source.textContent = cached.html
+    if (source.textContent !== cached.html)
+      source.textContent = cached.html
     if (cached.url) {
       if (image.getAttribute('src') !== cached.url)
         image.src = cached.url
@@ -722,8 +987,8 @@
       image.hidden = true
       note.textContent = '输出中没有可展示的 SVG，请查看源码'
     }
-    if (cached.url && scriptDriven(cached.html))
-      note.textContent = '该动画由脚本驱动；为安全起见预览不执行脚本，只显示静态画面或 CSS/SMIL 动画部分'
+    if (cached.url && cached.scripted)
+      note.textContent = '该动画由脚本驱动；为安全起见预览不执行脚本，脚本画出的部分（例如随踏板运动的腿）这里看不到。点「复制 HTML」，粘贴成 .html 文件用浏览器打开即可看完整动画'
   }
 
 
@@ -882,9 +1147,18 @@
     $('run-all').addEventListener('click', () => runAccounts(null))
     $('preview-close').addEventListener('click', () => {
       state.preview = null
-      if (stripVisibility)
-        stripVisibility.disconnect()
       $('preview').hidden = true
+      for (const card of state.cards.values())
+        renderRowHistory(card)
+    })
+    $('preview-copy').addEventListener('click', () => {
+      const preview = state.preview
+      const card = preview && state.cards.get(preview.accountId)
+      if (!card)
+        return
+      const { run } = previewRun(card.account)
+      if (run && run.success && run.hasHtml)
+        copyRun(preview.accountId, run.finishedAt, $('preview-copy'))
     })
     for (const button of document.querySelectorAll('#preview [data-tab]')) {
       button.addEventListener('click', () => {
