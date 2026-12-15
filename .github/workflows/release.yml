@@ -12,7 +12,7 @@ permissions:
 
 env:
   # 编译插件所用的宿主 SDK 版本；宿主大版本升级时改这里
-  HOST_REF: v3.63.1-rc.2
+  HOST_REF: v3.65.0
 
 jobs:
   build:
