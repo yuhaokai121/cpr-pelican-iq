@@ -3,11 +3,11 @@
   "name": "pelican-iq",
   "displayName": "账号智商检测",
   "publisher": "local",
-  "version": "0.1.6",
-  "description": "定时让每个 OpenAI 账号用 SVG 画一只骑自行车的鹈鹕，对比输出质量判断是否降智",
+  "version": "0.2.0",
+  "description": "按账号活跃度自动检测是否降智：有客户在用的账号定期画「鹈鹕骑自行车」动画，空闲账号做糖果推理题；卡片墙实时播放动画并自动判定车轮脱落等问题",
   "license": "Apache-2.0",
   "engines": {
-    "codex-proxy-rs": ">=3.63.0, <4.0.0"
+    "codex-proxy-rs": ">=3.65.0, <4.0.0"
   },
   "main": "bin/plugin",
   "runtime": "trustedProcess",
@@ -15,7 +15,10 @@
     "management": {
       "version": 2
     },
-    "maintenance": {}
+    "maintenance": {},
+    "observer": {
+      "version": 2
+    }
   },
   "configurationSchema": {
     "type": "object",
@@ -27,8 +30,7 @@
     "web/app.js": "text/javascript",
     "web/app.css": "text/css",
     "web/preview.js": "text/javascript",
-    "web/replay.js": "text/javascript",
-    "web/vendor/acorn.js": "text/javascript"
+    "web/live.js": "text/javascript"
   },
   "state": [
     {
@@ -37,9 +39,9 @@
       "schema": {
         "type": "object"
       },
-      "maximumRecords": 4,
-      "maximumBytes": 262144,
-      "maximumValueBytes": 65536,
+      "maximumRecords": 16,
+      "maximumBytes": 1048576,
+      "maximumValueBytes": 131072,
       "migratesFrom": []
     },
     {
@@ -56,8 +58,8 @@
           }
         }
       },
-      "maximumRecords": 1,
-      "maximumBytes": 262144,
+      "maximumRecords": 32,
+      "maximumBytes": 8388608,
       "maximumValueBytes": 262144,
       "migratesFrom": []
     },
@@ -99,7 +101,7 @@
           }
         }
       },
-      "maximumRecords": 2000,
+      "maximumRecords": 5000,
       "maximumBytes": 16777216,
       "maximumValueBytes": 262144,
       "migratesFrom": []

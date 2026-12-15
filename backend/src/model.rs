@@ -37,13 +37,14 @@ pub struct Target<'a> {
     pub model: &'a str,
     pub reasoning_effort: &'a str,
     pub account_id: &'a str,
+    pub instructions: &'a str,
     pub prompt: &'a str,
 }
 
 pub async fn generate(host: &HostClient, target: &Target<'_>) -> Result<Generation, PluginFault> {
     let mut body = json!({
         "model": target.model,
-        "instructions": "You are a careful front-end engineer. Reply with one complete, self-contained HTML document.",
+        "instructions": target.instructions,
         "input": [{
             "role": "user",
             "content": [{ "type": "input_text", "text": target.prompt }],
