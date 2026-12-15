@@ -1,11 +1,14 @@
 //! 管理页面的接口；页面只写设置与手动队列，检测本身由维护轮次执行
 
 use crate::{
+    activity,
     host::{describe_fault, list_accounts, list_keys, list_models},
+    reconcile::is_active,
+    score::apply_visual,
     store::{
-        self, Entry, HISTORY_NS, HTML_NS, History, HtmlRecord, QUEUE_KEY, Queue, REPLAY_KEY,
-        RUNS_NS, ReplayGuard, RunMeta, SETTINGS_KEY, SETTINGS_NS, SUMMARY_KEY, SUMMARY_NS,
-        Settings, Status, Summary, now_ms, run_key,
+        self, Entry, HISTORY_NS, HTML_NS, History, HtmlRecord, PROVISION_KEY, Provision,
+        QUEUE_KEY, Queue, REPLAY_KEY, ROUND_KEY, RUNS_NS, ReplayGuard, Requested, Round,
+        SETTINGS_KEY, SETTINGS_NS, Settings, Status, Visual, now_ms, refresh_grade, run_key,
     },
 };
 use gateway_plugin_sdk::{
@@ -50,14 +53,14 @@ pub fn registration() -> ManagementRegistration {
             post("api/settings"),
             post("api/run"),
             post("api/replay-guard"),
+            post("api/visual"),
         ],
         resources: [
             "web/index.html",
             "web/app.js",
             "web/app.css",
             "web/preview.js",
-            "web/replay.js",
-            "web/vendor/acorn.js",
+            "web/live.js",
         ]
         .into_iter()
         .map(|path| ManagementResource {
@@ -68,7 +71,7 @@ pub fn registration() -> ManagementRegistration {
         pages: vec![ManagementPage {
             id: "pelican-iq".to_owned(),
             title: "账号智商检测".to_owned(),
-            description: Some("定时让每个账号画一只骑自行车的鹈鹕".to_owned()),
+            description: Some("在用账号画鹈鹕骑自行车、空闲账号做糖果题，自动判定降智".to_owned()),
             entry: "web/index.html".to_owned(),
             icon: None,
         }],
@@ -140,10 +143,16 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Reply {
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "api/overview") => overview(call).await,
         ("GET", "api/models") => {
-            let Some(key) =
-                query_param(&request.query, "clientKeyId").filter(|key| !key.is_empty())
-            else {
-                return error(400, "缺少 clientKeyId");
+            let key = match query_param(&request.query, "clientKeyId").filter(|key| !key.is_empty()) {
+                Some(key) => key,
+                None => {
+                    let (provision, _) =
+                        store::load::<Provision>(&call.host, SETTINGS_NS, PROVISION_KEY).await?;
+                    if provision.key_id.is_empty() {
+                        return error(400, "缺少 clientKeyId");
+                    }
+                    provision.key_id
+                }
             };
             respond(
                 200,
@@ -184,6 +193,7 @@ async fn route(call: &TypedCall<ManagementRequest>) -> Reply {
         ("POST", "api/settings") => save_settings(call).await,
         ("POST", "api/run") => enqueue(call).await,
         ("POST", "api/replay-guard") => replay_guard(call).await,
+        ("POST", "api/visual") => visual(call).await,
         _ => error(404, "接口不存在"),
     }
 }
@@ -293,40 +303,43 @@ struct AccountView {
     entry: Entry,
     enabled: bool,
     credential_state: String,
+    /// 最近一次客户请求（不含检测请求）
+    last_activity_at: Option<i64>,
+    active: bool,
 }
 
 async fn overview(call: &TypedCall<ManagementRequest>) -> Reply {
     let host = &call.host;
-    let (settings, _) = store::load::<Settings>(host, SETTINGS_NS, SETTINGS_KEY).await?;
-    let (summary, _) = store::load::<Summary>(host, SUMMARY_NS, SUMMARY_KEY).await?;
+    let (settings, _) = store::load_settings(host).await?;
+    let (provision, _) = store::load::<Provision>(host, SETTINGS_NS, PROVISION_KEY).await?;
+    let (round, _) = store::load::<Round>(host, SETTINGS_NS, ROUND_KEY).await?;
+    let entries = store::load_entries(host).await?;
     let (queue, _) = store::load::<Queue>(host, SETTINGS_NS, QUEUE_KEY).await?;
     let accounts = list_accounts(host).await?;
     // Key 目录读取失败不影响卡片展示
     let keys = list_keys(host).await.unwrap_or_default();
+    let activity = activity::snapshot();
+    let now = now_ms();
 
     let views: Vec<AccountView> = accounts
         .into_iter()
         .map(|account| {
-            let mut entry = summary
-                .entries
-                .get(&account.account_id)
-                .cloned()
-                .unwrap_or_default();
+            let mut entry = entries.get(&account.account_id).cloned().unwrap_or_default();
             // 维护轮次尚未同步的新账号，先用宿主资料填充
             entry.account_id.clone_from(&account.account_id);
             entry.name.clone_from(&account.name);
             entry.email.clone_from(&account.email);
             entry.plan_type.clone_from(&account.plan_type);
-            entry
-                .authentication_kind
-                .clone_from(&account.authentication_kind);
-            if account.enabled
-                && entry.status != Status::Running
-                && (queue.all || queue.account_ids.contains(&account.account_id))
-            {
-                entry.status = Status::Queued;
+            entry.authentication_kind.clone_from(&account.authentication_kind);
+            if account.enabled && entry.status != Status::Running {
+                if let Some(requested) = queue.items.get(&account.account_id).copied().or(queue.all) {
+                    entry.forced = Some(requested);
+                    entry.status = Status::Queued;
+                }
             }
             AccountView {
+                last_activity_at: activity.get(&account.account_id).copied(),
+                active: is_active(&settings, &activity, &account.account_id, now),
                 entry,
                 enabled: account.enabled,
                 credential_state: account.credential_state,
@@ -337,41 +350,21 @@ async fn overview(call: &TypedCall<ManagementRequest>) -> Reply {
     respond(
         200,
         &json!({
-            "now": now_ms(),
+            "now": now,
             "settings": settings,
             "keys": keys,
+            "provision": provision,
             "accounts": views,
-            "lastRoundAt": summary.last_round_at,
+            "lastRoundAt": round.last_round_at,
+            "nativeOk": round.native_ok,
+            "roundNote": round.note,
         }),
     )
 }
 
-/// 账号的检测历史，从新到旧；升级前只有「最近一次」结果时，用它和摘要补出一条
+/// 账号的检测历史，从新到旧
 async fn history(call: &TypedCall<ManagementRequest>, account_id: &str) -> Reply {
-    let host = &call.host;
-    let (mut history, _) = store::load::<History>(host, HISTORY_NS, account_id).await?;
-    if history.runs.is_empty() {
-        let (latest, _) = store::load::<Option<HtmlRecord>>(host, HTML_NS, account_id).await?;
-        if let Some(latest) = latest {
-            let (summary, _) = store::load::<Summary>(host, SUMMARY_NS, SUMMARY_KEY).await?;
-            let entry = summary
-                .entries
-                .get(account_id)
-                .filter(|entry| entry.last_success_at == Some(latest.finished_at));
-            history.runs.push(RunMeta {
-                finished_at: latest.finished_at,
-                success: true,
-                has_html: true,
-                score: entry.and_then(|entry| entry.score),
-                checks: entry.and_then(|entry| entry.checks.clone()),
-                model: entry.and_then(|entry| entry.model.clone()),
-                output_tokens: entry.and_then(|entry| entry.output_tokens),
-                reasoning_tokens: entry.and_then(|entry| entry.reasoning_tokens),
-                duration_ms: entry.and_then(|entry| entry.duration_ms).unwrap_or(0),
-                ..RunMeta::default()
-            });
-        }
-    }
+    let (mut history, _) = store::load::<History>(&call.host, HISTORY_NS, account_id).await?;
     history.runs.reverse();
     respond(200, &json!({ "runs": history.runs }))
 }
@@ -398,6 +391,9 @@ struct RunRequest {
     all: bool,
     #[serde(default)]
     account_ids: Vec<String>,
+    /// auto / pelican / candy
+    #[serde(default)]
+    kind: Requested,
 }
 
 async fn enqueue(call: &TypedCall<ManagementRequest>) -> Reply {
@@ -412,11 +408,11 @@ async fn enqueue(call: &TypedCall<ManagementRequest>) -> Reply {
         return error(400, "账号数量过多");
     }
     store::update::<Queue, _>(&call.host, SETTINGS_NS, QUEUE_KEY, |queue| {
-        queue.all |= request.all;
+        if request.all {
+            queue.all = Some(request.kind);
+        }
         for id in &request.account_ids {
-            if !queue.account_ids.contains(id) {
-                queue.account_ids.push(id.clone());
-            }
+            queue.items.insert(id.clone(), request.kind);
         }
     })
     .await?;
@@ -467,6 +463,71 @@ async fn replay_guard(call: &TypedCall<ManagementRequest>) -> Reply {
         .chain(guard.others(&request.session))
         .collect();
     respond(200, &json!({ "blocked": blocked, "suspect": suspect }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VisualRequest {
+    account_id: String,
+    finished_at: i64,
+    #[serde(default)]
+    wheels_found: u8,
+    #[serde(default)]
+    wheels_detached: bool,
+    #[serde(default)]
+    static_scene: bool,
+    #[serde(default)]
+    drift: Option<f64>,
+    #[serde(default)]
+    offscreen: Option<f64>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// 页面实际播放动画后测得的车轮情况写回：更新那次检测的星级；如果是该账号最近一次鹈鹕题，同时更新卡片
+async fn visual(call: &TypedCall<ManagementRequest>) -> Reply {
+    let request: VisualRequest = match serde_json::from_slice(&call.payload) {
+        Ok(request) => request,
+        Err(_) => return error(400, "请求格式无效"),
+    };
+    if request.account_id.is_empty() || request.account_id.len() > 256 {
+        return error(400, "请求格式无效");
+    }
+    let clamp = |value: Option<f64>| {
+        value
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(0.0, 100.0))
+    };
+    let visual = Visual {
+        checked_at: now_ms(),
+        wheels_found: request.wheels_found.min(2),
+        wheels_detached: request.wheels_detached,
+        static_scene: request.static_scene,
+        drift: clamp(request.drift),
+        offscreen: clamp(request.offscreen),
+        note: request.note.map(|note| note.chars().take(120).collect()),
+    };
+    let updated = store::record_visual(&call.host, &request.account_id, request.finished_at, &visual, |run| {
+        apply_visual(run.static_score.or(run.score).unwrap_or(0), Some(&visual))
+    })
+    .await?;
+    let Some(updated) = updated else {
+        return error(404, "这次检测已不在历史里");
+    };
+    let finished_at = request.finished_at;
+    store::update_entry(&call.host, &request.account_id, |entry| {
+        if let Some(pelican) = entry
+            .pelican
+            .as_mut()
+            .filter(|pelican| pelican.finished_at == finished_at)
+        {
+            pelican.visual = Some(visual.clone());
+            pelican.score = apply_visual(pelican.static_score, Some(&visual));
+            refresh_grade(entry);
+        }
+    })
+    .await?;
+    respond(200, &json!({ "score": updated.score, "visual": visual }))
 }
 
 #[cfg(test)]

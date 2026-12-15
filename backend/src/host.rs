@@ -8,7 +8,8 @@ use gateway_plugin_sdk::{
         STATE_GET, STATE_PUT, StateDeleteRequest, StateDeleteResult, StateGetRequest,
         StateGetResult, StatePutRequest, StatePutResult,
     },
-    client::{HostClient, SessionError},
+    call::middleware::{MiddlewareHeader, http::Version},
+    client::{HostClient, HttpBody, HttpFrame, HttpRequest, SessionError},
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -206,4 +207,90 @@ pub fn describe_fault(fault: &PluginFault) -> String {
         text.push('…');
     }
     text
+}
+
+/// 以插件身份调用网关自己的管理接口（`host.http.dispatch`，不经网络回环，宿主记系统审计）。
+/// 返回管理响应信封里的 `data`；HTTP 非 2xx 或信封 `code` 不是 200 时返回错误
+pub async fn admin_call(
+    host: &HostClient,
+    method: &str,
+    uri: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, PluginFault> {
+    let mut headers = vec![MiddlewareHeader {
+        name: "accept".to_owned(),
+        value: b"application/json".to_vec(),
+    }];
+    let body = match body {
+        Some(value) => {
+            headers.push(MiddlewareHeader {
+                name: "content-type".to_owned(),
+                value: b"application/json".to_vec(),
+            });
+            HttpBody::from_bytes(serde_json::to_vec(value).map_err(|_| invalid_callback())?)
+        }
+        None => HttpBody::empty(),
+    };
+    let mut response = host
+        .dispatch_http(HttpRequest {
+            settings: serde_json::Value::Null,
+            method: method.to_owned(),
+            uri: uri.to_owned(),
+            version: Version::Http11,
+            headers,
+            timeout_ms: Some(30_000),
+            body,
+        })
+        .await?;
+    let mut bytes = Vec::new();
+    while let Some(frame) = response.body.read().await? {
+        if let HttpFrame::Data(data) = frame {
+            bytes.extend_from_slice(&data);
+            if bytes.len() > 16 * 1024 * 1024 {
+                return Err(PluginFault::new(ErrorCode::Capacity, "管理接口响应过大"));
+            }
+        }
+    }
+    let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let code = envelope.get("code").and_then(serde_json::Value::as_i64);
+    if !(200..300).contains(&response.status) || code.is_some_and(|code| code != 200) {
+        let message = envelope
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("管理接口调用失败");
+        return Err(PluginFault::new(
+            ErrorCode::Upstream,
+            format!("{method} {} → HTTP {}：{message}", uri.split('?').next().unwrap_or(uri), response.status),
+        ));
+    }
+    Ok(envelope.get("data").cloned().unwrap_or(serde_json::Value::Null))
+}
+
+/// 后台账号列表（只取 OpenAI 账号），按页拉全
+pub async fn admin_accounts(host: &HostClient) -> Result<Vec<serde_json::Value>, PluginFault> {
+    let mut items = Vec::new();
+    for page in 1u32..=50 {
+        let data = admin_call(
+            host,
+            "GET",
+            &format!("/api/admin/accounts?page={page}&pageSize=200&provider=openai&sortBy=name&sortDirection=asc"),
+            None,
+        )
+        .await?;
+        let batch = data
+            .get("items")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let count = batch.len();
+        items.extend(batch);
+        let total_pages = data
+            .pointer("/page/totalPages")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1);
+        if count < 200 || u64::from(page) >= total_pages {
+            break;
+        }
+    }
+    Ok(items)
 }
